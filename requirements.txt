@@ -14,14 +14,6 @@ numpy==1.26.4
 # Critical Hidden Dependencies (Resolves NumpyMimic & complex128 conflicts)
 autoray==0.6.12
 
-# Encryption and Security
-tenseal
-cryptography
-pycryptodome
-
-# Blockchain and Web3 Libraries
-web3
-
 # Miscellaneous
 pandas
 matplotlib

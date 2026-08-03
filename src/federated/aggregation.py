@@ -21,24 +21,6 @@ def standard_fedavg(client_weights_list):
         
     return avg_weights
 
-# Generate adaptive factors for each client (recycled from Epa's code)
-def generate_adaptive_factors(num_clients, lower=0.5, upper=1.5):
-    factors = [np.random.uniform(lower, upper) for _ in range(num_clients)]
-    return factors
-
-# Trust-based weighting using reputation scores
-def trust_based_weighting(factors, reputation_scores):
-    client_addresses = list(reputation_scores.keys())
-    
-    # Multiply random factor by the reputation score
-    adjusted_factors = [factors[i] * reputation_scores[client_addresses[i]] for i in range(len(factors))]
-    total_factor = sum(adjusted_factors)
-    
-    # Normalize the adjusted factors so they sum to 1
-    adjusted_factors = [f / total_factor for f in adjusted_factors]
-    
-    return adjusted_factors
-
 # Apply decrypted global weights to local client models
 def update_client_models(client_models, global_weights):
     #Update local client models with the newly aggregated global weights.
