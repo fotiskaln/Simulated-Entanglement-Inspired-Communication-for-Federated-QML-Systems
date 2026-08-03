@@ -1,15 +1,18 @@
 # Quantum Federated Learning Project Dependencies
 
 # Quantum and Quantum-inspired Libraries
-pennylane
+pennylane==0.35.0
 torch
 
 # Machine Learning Libraries
-tensorflow
-keras
+tensorflow==2.15.0
+keras==2.15.0
 scikit-learn
 imbalanced-learn
-numpy
+numpy==1.26.4
+
+# Critical Hidden Dependencies (Resolves NumpyMimic & complex128 conflicts)
+autoray==0.6.12
 
 # Encryption and Security
 tenseal
@@ -23,7 +26,7 @@ web3
 pandas
 matplotlib
 scipy
-shap
+shap==0.44.1
 
 # For simulation (e.g., QKD) tools
-qiskit
+qiskit==0.45.3
