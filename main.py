@@ -5,6 +5,14 @@ import pandas as pd
 import tensorflow as tf
 from sklearn.datasets import make_classification
 
+"""
+
+Due to the new version of TensorFlow, the following warning is raised:
+WARNING:tensorflow:From C:\Users\christos\AppData\Local\Programs\Python\Python310\lib\site-packages\tensorflow\python\ops\nn_ops.py:4226: complex128 to an incompatible dtype float64. This will be an error in a future version of TensorFlow.
+in order to suppress this warning, we set the environment variable TF_CPP_MIN_LOG_LEVEL to '2' and filter out the specific warning message using a custom logging filter.
+
+"""
+
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2' 
 
 class ComplexWarningFilter(logging.Filter):
