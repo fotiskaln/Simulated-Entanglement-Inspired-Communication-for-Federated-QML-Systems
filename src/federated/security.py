@@ -1,3 +1,12 @@
+"""
+
+Originally we made this file to implement the security features of our federated learning system.
+It includes functions for Shamir's Secret Sharing, CKKS encryption, quantum-resistant hashing, AES encryption/decryption
+and simulating QKD resources.
+We concluded that security features are not necessary for our current implementation, so we branched out this version of the model.
+
+"""
+
 import random
 import struct
 from hashlib import sha256
