@@ -5,7 +5,7 @@ import pandas as pd
 import tensorflow as tf
 from sklearn.datasets import make_classification
 
-"""
+r"""
 
 Due to the new version of TensorFlow, the following warning is raised:
 WARNING:tensorflow:From C:\Users\christos\AppData\Local\Programs\Python\Python310\lib\site-packages\tensorflow\python\ops\nn_ops.py:4226: complex128 to an incompatible dtype float64. This will be an error in a future version of TensorFlow.
@@ -35,13 +35,13 @@ def main():
 
     # System parameters
     NUM_CLIENTS = 3
-    ITERATIONS = 10
-    EPOCHS_PER_CLIENT = 8
+    ITERATIONS = 3
+    EPOCHS_PER_CLIENT = 3
     N_FEATURES = 4  
     
     # 1. Data Generation & Splitting
     X, y = make_classification(
-        n_samples=600, 
+        n_samples=150, 
         n_features=N_FEATURES, 
         n_informative=2, 
         n_redundant=0, 
