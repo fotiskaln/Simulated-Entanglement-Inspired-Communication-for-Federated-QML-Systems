@@ -1,10 +1,6 @@
 import numpy as np
 
 def sparse_parameter_shift(qnode, data_input, weights, mask):
-    
-    
-    
-    
     gradients = np.zeros_like(weights)
     shift = np.pi / 2.0
     
