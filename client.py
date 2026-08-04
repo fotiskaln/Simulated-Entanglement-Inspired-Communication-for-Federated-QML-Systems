@@ -1,4 +1,4 @@
-import flwr as fl
+'''import flwr as fl
 import numpy as np
 # Import όπως ακριβώς αναφέρεται στον οδηγό
 from src.quantum_models.qnn_pennylane import build_hybrid_model
@@ -59,4 +59,4 @@ def main():
     fl.client.start_client(server_address="127.0.0.1:8080", client=client.to_client())
 
 if __name__ == "__main__":
-    main()
+    main()'''

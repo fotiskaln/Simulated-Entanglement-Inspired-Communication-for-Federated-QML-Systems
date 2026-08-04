@@ -1,4 +1,4 @@
-import numpy as np
+'''import numpy as np
 
 def generate_shared_latent_vector(size, seed=42):
     # Set PRNG seed
@@ -59,4 +59,4 @@ def server_reconstruction_and_aggregation(client_measurements_list, original_wei
             
         avg_weights.append(layer_sum / num_clients)
         
-    return avg_weights
+    return avg_weights'''

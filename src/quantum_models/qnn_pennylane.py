@@ -107,3 +107,4 @@ def build_hybrid_model(n_inputs, n_classes=2, learning_rate=0.01):
     )
 
     return model
+

@@ -1,4 +1,4 @@
-import flwr as fl
+'''import flwr as fl
 
 def main():
     # Ορισμός της κλασικής στρατηγικής FedAvg
@@ -19,4 +19,4 @@ def main():
     )
 
 if __name__ == "__main__":
-    main()
+    main()'''
