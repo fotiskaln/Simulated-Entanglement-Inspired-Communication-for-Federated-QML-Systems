@@ -109,7 +109,7 @@ def main():
     model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
     
     client = FlowerClient(model, X_train, y_train, X_test, y_test)
-    fl.client.start_client(server_address="127.0.0.1:8080", client=client.to_client())
+    fl.client.start_client(server_address="127.0.0.1:8081", client=client.to_client())
 
 if __name__ == "__main__":
     main()
