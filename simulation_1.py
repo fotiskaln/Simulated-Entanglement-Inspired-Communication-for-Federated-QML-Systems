@@ -23,22 +23,50 @@ import flwr as fl
 import numpy as np
 import pennylane as qml
 from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
-from flwr_datasets import FederatedDataset
 
 from src.quantum_models.qnn_pennylane import build_hybrid_model
 from src.federated.new_shared_seed import generate_sparse_mask
 
 # ==========================================
-# 1. SETUP & CONSTANTS
+# 1. SETUP & DATA (No HuggingFace Dependencies)
 # ==========================================
-NUM_CLIENTS = 10  # Μπορείς να βάλεις 50 ή 100 αργότερα
-N_FEATURES = 784  # MNIST images are 28x28 = 784 pixels
+NUM_CLIENTS = 10
+N_FEATURES = 784  # MNIST 28x28
 
-# Initialize Federated Dataset (Downloads and partitions MNIST automatically)
-fds = FederatedDataset(dataset="mnist", partitioners={"train": NUM_CLIENTS})
+def get_mnist_non_iid(num_clients):
+    print("[*] Downloading/Loading native MNIST via Keras...")
+    (X_train, y_train), (X_test, y_test) = tf.keras.datasets.mnist.load_data()
+    
+    # Flatten images to 1D arrays and normalize
+    X_train = X_train.reshape(-1, N_FEATURES).astype('float64') / 255.0
+    X_test = X_test.reshape(-1, N_FEATURES).astype('float64') / 255.0
+    
+    # Sort to create non-IID distribution
+    sort_indices = np.argsort(y_train)
+    X_sorted = X_train[sort_indices]
+    y_sorted = y_train[sort_indices]
+    
+    client_size = len(y_train) // num_clients
+    client_data = []
+    
+    for i in range(num_clients):
+        start_idx = i * client_size
+        end_idx = start_idx + client_size if i < num_clients - 1 else len(y_train)
+        
+        X_c = X_sorted[start_idx:end_idx]
+        y_c = y_sorted[start_idx:end_idx]
+        
+        # Local shuffle to avoid perfectly sorted batches
+        shuffle_idx = np.random.permutation(len(y_c))
+        client_data.append((X_c[shuffle_idx], y_c[shuffle_idx]))
+        
+    return client_data, (X_test, y_test)
 
-# Dummy model for the Server to learn shapes
-dummy_model = build_hybrid_model(N_FEATURES)
+# Load data ONCE globally for all virtual clients
+CLIENT_DATA_SPLITS, GLOBAL_TEST_DATA = get_mnist_non_iid(NUM_CLIENTS)
+
+# Dummy model for shapes (10 classes for MNIST digits 0-9)
+dummy_model = build_hybrid_model(N_FEATURES, n_classes=10)
 dummy_weights = dummy_model.get_weights()
 MODEL_SHAPES = [w.shape for w in dummy_weights]
 TOTAL_PARAMS = sum(np.prod(s) for s in MODEL_SHAPES)
@@ -73,9 +101,7 @@ class FlowerClient(fl.client.NumPyClient):
             activation_rate=activation_rate
         )
         
-        # Track quantum executions
         with qml.Tracker() as tracker:
-            # Simulated training (noise addition)
             learning_updates = np.random.normal(0, 0.01, size=len(selected_indices))
             flat_weights[selected_indices] += learning_updates
             
@@ -120,24 +146,18 @@ class FlowerClient(fl.client.NumPyClient):
         return float(loss), len(self.x_test), metrics_dict
 
 # ==========================================
-# 3. CLIENT FACTORY (Loads data per client)
+# 3. CLIENT FACTORY
 # ==========================================
 def client_fn(cid: str) -> fl.client.Client:
-    """Creates a FlowerClient instance for the given client ID."""
-    # Load specific client's partition
-    partition = fds.load_partition(int(cid), "train")
-    partition.set_format("numpy")
+    client_id = int(cid)
+    X_client, y_client = CLIENT_DATA_SPLITS[client_id]
     
-    # Flatten 28x28 images to 784 and normalize to [0, 1]
-    X = partition["image"].reshape(-1, N_FEATURES) / 255.0
-    y = partition["label"]
+    split_idx = int(len(X_client) * 0.8)
+    X_train, y_train = X_client[:split_idx], y_client[:split_idx]
+    X_test, y_test = X_client[split_idx:], y_client[split_idx:]
     
-    # Split into 80% train, 20% test for local evaluation
-    split_idx = int(len(X) * 0.8)
-    X_train, y_train = X[:split_idx], y[:split_idx]
-    X_test, y_test = X[split_idx:], y[split_idx:]
-    
-    model = build_hybrid_model(N_FEATURES, n_classes=10) # MNIST has 10 classes (0-9)
+    # Needs n_classes=10 for MNIST
+    model = build_hybrid_model(N_FEATURES, n_classes=10)
     model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
     
     return FlowerClient(cid, model, X_train, y_train, X_test, y_test).to_client()
@@ -159,7 +179,6 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
         config = {"server_round": server_round}
         fit_ins = fl.common.FitIns(parameters, config)
         
-        # Sample clients based on fraction_fit (e.g., 50% of clients per round)
         clients = client_manager.sample(
             num_clients=int(NUM_CLIENTS * self.fraction_fit), 
             min_num_clients=self.min_fit_clients
@@ -213,8 +232,8 @@ if __name__ == "__main__":
         total_params=TOTAL_PARAMS,
         model_shapes=MODEL_SHAPES,
         activation_rate=0.2,
-        fraction_fit=0.5,       # Train 50% of clients each round (5 clients)
-        fraction_evaluate=0.5,  # Evaluate on 50% of clients
+        fraction_fit=0.5,
+        fraction_evaluate=0.5,
         min_fit_clients=2,
         min_evaluate_clients=2,
         min_available_clients=NUM_CLIENTS
@@ -227,6 +246,5 @@ if __name__ == "__main__":
         num_clients=NUM_CLIENTS,
         config=fl.server.ServerConfig(num_rounds=5),
         strategy=strategy,
-        # Restrict resources to avoid crashing your machine (1 CPU core per virtual client)
         client_resources={"num_cpus": 1.0, "num_gpus": 0.0} 
     )
