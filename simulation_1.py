@@ -49,20 +49,25 @@ from src.quantum_models.qnn_pennylane import build_hybrid_model
 from src.federated.new_shared_seed import generate_sparse_mask
 
 # ==========================================
-# 2. DATA LOAD 
+# 2. DATA LOAD (EMNIST / FEMNIST Proxy)
 # ==========================================
-NUM_CLIENTS = 10
-N_FEATURES = 784  # MNIST 28x28
+from emnist import extract_training_samples, extract_test_samples
 
-def get_mnist_non_iid(num_clients):
-    print("[*] Downloading/Loading native MNIST via Keras...")
-    (X_train, y_train), (X_test, y_test) = tf.keras.datasets.mnist.load_data()
+NUM_CLIENTS = 10
+N_FEATURES = 784  # Παραμένει 28x28
+N_CLASSES = 62    # ΣΗΜΑΝΤΙΚΟ: Το FEMNIST έχει 62 κλάσεις (0-9, a-z, A-Z)
+
+def get_femnist_non_iid(num_clients):
+    print("[*] Downloading/Loading EMNIST (byclass) for FEMNIST simulation...")
+    # Φορτώνουμε το byclass split που περιέχει 62 κλάσεις
+    X_train, y_train = extract_training_samples('byclass')
+    X_test, y_test = extract_test_samples('byclass')
     
     # Flatten images to 1D arrays and normalize
     X_train = X_train.reshape(-1, N_FEATURES).astype('float64') / 255.0
     X_test = X_test.reshape(-1, N_FEATURES).astype('float64') / 255.0
     
-    # Sort to create non-IID distribution
+    # Sort to create non-IID distribution (ίδια λογική με πριν)
     sort_indices = np.argsort(y_train)
     X_sorted = X_train[sort_indices]
     y_sorted = y_train[sort_indices]
@@ -83,11 +88,12 @@ def get_mnist_non_iid(num_clients):
         
     return client_data, (X_test, y_test)
 
-# Load data ONCE globally for all virtual clients
-CLIENT_DATA_SPLITS, GLOBAL_TEST_DATA = get_mnist_non_iid(NUM_CLIENTS)
+# Φόρτωση δεδομένων
+CLIENT_DATA_SPLITS, GLOBAL_TEST_DATA = get_femnist_non_iid(NUM_CLIENTS)
 
-# Dummy model for shapes
-dummy_model = build_hybrid_model(N_FEATURES, n_classes=10)
+# Dummy model για τον υπολογισμό των διαστάσεων
+# ΠΡΟΣΟΧΗ: n_classes=N_CLASSES πλέον, όχι 10!
+dummy_model = build_hybrid_model(N_FEATURES, n_classes=N_CLASSES)
 dummy_weights = dummy_model.get_weights()
 MODEL_SHAPES = [w.shape for w in dummy_weights]
 TOTAL_PARAMS = sum(np.prod(s) for s in MODEL_SHAPES)
@@ -109,7 +115,8 @@ class FlowerClient(fl.client.NumPyClient):
     def get_parameters(self, config):
         # Build, extract, destroy
         tf.keras.backend.clear_session()
-        model = build_hybrid_model(N_FEATURES, n_classes=10)
+        # ΔΙΟΡΘΩΣΗ: Χρήση N_CLASSES αντί για 10
+        model = build_hybrid_model(N_FEATURES, n_classes=N_CLASSES)
         weights = model.get_weights()
         del model
         tf.keras.backend.clear_session()
@@ -120,7 +127,8 @@ class FlowerClient(fl.client.NumPyClient):
         tf.keras.backend.clear_session()
         
         # 1. Build and compile the model entirely inside the execution scope
-        model = build_hybrid_model(N_FEATURES, n_classes=10)
+        # ΔΙΟΡΘΩΣΗ: Χρήση N_CLASSES αντί για 10
+        model = build_hybrid_model(N_FEATURES, n_classes=N_CLASSES)
         model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
         model.set_weights(parameters)
         
@@ -160,7 +168,8 @@ class FlowerClient(fl.client.NumPyClient):
         tf.keras.backend.clear_session()
         
         # 1. Build and compile locally
-        model = build_hybrid_model(N_FEATURES, n_classes=10)
+        # ΔΙΟΡΘΩΣΗ: Χρήση N_CLASSES αντί για 10
+        model = build_hybrid_model(N_FEATURES, n_classes=N_CLASSES)
         model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
         model.set_weights(parameters)
         
@@ -204,6 +213,9 @@ class FlowerClient(fl.client.NumPyClient):
 def client_fn(context: Context) -> fl.client.Client:
     # Safely clear the session BEFORE the new client is built
     tf.keras.backend.clear_session()
+
+    # ΔΙΟΡΘΩΣΗ: Αφαιρέθηκε η άσκοπη δημιουργία του Keras model εδώ, 
+    # ώστε να μείνει "καθαρός" ο worker του Ray
     
     cid = context.node_config["partition-id"]
     client_id = int(cid)
