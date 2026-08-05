@@ -5,9 +5,7 @@ import os
 import logging
 import warnings
 
-# --- PROTOBUF COMPATIBILITY PATCH ---
-# Fixes "AttributeError: 'MessageFactory' object has no attribute 'GetPrototype'"
-# by routing the deprecated Keras call to the new protobuf method.
+# Fixes Attribute error
 try:
     from google.protobuf.message_factory import MessageFactory
     def get_message_class(self, descriptor):
@@ -20,7 +18,7 @@ except ImportError:
 import tensorflow as tf
 import gc
 
-# Κλείδωμα των threads του TensorFlow για αποφυγή Access Violation
+#Escape TensorFlow's multithreading to avoid Access Violation on Windows/Ray
 tf.config.threading.set_inter_op_parallelism_threads(1)
 tf.config.threading.set_intra_op_parallelism_threads(1)
 
@@ -38,7 +36,7 @@ logger.setLevel(logging.ERROR)
 logger.addFilter(ComplexWarningFilter())
 tf.keras.backend.set_floatx('float64')
 
-# Regular Imports
+#Regular Imports
 import flwr as fl
 from flwr.common import Context
 import numpy as np
@@ -49,25 +47,20 @@ from src.quantum_models.qnn_pennylane import build_hybrid_model
 from src.federated.new_shared_seed import generate_sparse_mask
 
 # ==========================================
-# 2. DATA LOAD (EMNIST / FEMNIST Proxy)
+# 2. DATA LOAD 
 # ==========================================
-from emnist import extract_training_samples, extract_test_samples
-
 NUM_CLIENTS = 10
-N_FEATURES = 784  # Παραμένει 28x28
-N_CLASSES = 62    # ΣΗΜΑΝΤΙΚΟ: Το FEMNIST έχει 62 κλάσεις (0-9, a-z, A-Z)
+N_FEATURES = 784  # MNIST 28x28
 
-def get_femnist_non_iid(num_clients):
-    print("[*] Downloading/Loading EMNIST (byclass) for FEMNIST simulation...")
-    # Φορτώνουμε το byclass split που περιέχει 62 κλάσεις
-    X_train, y_train = extract_training_samples('byclass')
-    X_test, y_test = extract_test_samples('byclass')
+def get_mnist_non_iid(num_clients):
+    print("[*] Downloading/Loading native MNIST via Keras...")
+    (X_train, y_train), (X_test, y_test) = tf.keras.datasets.mnist.load_data()
     
     # Flatten images to 1D arrays and normalize
     X_train = X_train.reshape(-1, N_FEATURES).astype('float64') / 255.0
     X_test = X_test.reshape(-1, N_FEATURES).astype('float64') / 255.0
     
-    # Sort to create non-IID distribution (ίδια λογική με πριν)
+    # Sort to create non-IID distribution
     sort_indices = np.argsort(y_train)
     X_sorted = X_train[sort_indices]
     y_sorted = y_train[sort_indices]
@@ -88,12 +81,11 @@ def get_femnist_non_iid(num_clients):
         
     return client_data, (X_test, y_test)
 
-# Φόρτωση δεδομένων
-CLIENT_DATA_SPLITS, GLOBAL_TEST_DATA = get_femnist_non_iid(NUM_CLIENTS)
+#Load the non-IID MNIST data splits for clients and the global test set
+CLIENT_DATA_SPLITS, GLOBAL_TEST_DATA = get_mnist_non_iid(NUM_CLIENTS)
 
-# Dummy model για τον υπολογισμό των διαστάσεων
-# ΠΡΟΣΟΧΗ: n_classes=N_CLASSES πλέον, όχι 10!
-dummy_model = build_hybrid_model(N_FEATURES, n_classes=N_CLASSES)
+# Dummy model for shapes
+dummy_model = build_hybrid_model(N_FEATURES, n_classes=10)
 dummy_weights = dummy_model.get_weights()
 MODEL_SHAPES = [w.shape for w in dummy_weights]
 TOTAL_PARAMS = sum(np.prod(s) for s in MODEL_SHAPES)
@@ -105,8 +97,6 @@ print(f"[*] Server detected {TOTAL_PARAMS} total parameters in the model.")
 class FlowerClient(fl.client.NumPyClient):
     def __init__(self, cid, x_train, y_train, x_test, y_test):
         self.cid = cid
-        # We NO LONGER store self.model here. 
-        # Holding a TF model in the Ray actor causes the Access Violation on actor reuse.
         self.x_train = x_train
         self.y_train = y_train
         self.x_test = x_test
@@ -115,8 +105,7 @@ class FlowerClient(fl.client.NumPyClient):
     def get_parameters(self, config):
         # Build, extract, destroy
         tf.keras.backend.clear_session()
-        # ΔΙΟΡΘΩΣΗ: Χρήση N_CLASSES αντί για 10
-        model = build_hybrid_model(N_FEATURES, n_classes=N_CLASSES)
+        model = build_hybrid_model(N_FEATURES, n_classes=10)
         weights = model.get_weights()
         del model
         tf.keras.backend.clear_session()
@@ -126,9 +115,8 @@ class FlowerClient(fl.client.NumPyClient):
     def fit(self, parameters, config):
         tf.keras.backend.clear_session()
         
-        # 1. Build and compile the model entirely inside the execution scope
-        # ΔΙΟΡΘΩΣΗ: Χρήση N_CLASSES αντί για 10
-        model = build_hybrid_model(N_FEATURES, n_classes=N_CLASSES)
+        #Build and compile the model entirely inside the execution scope
+        model = build_hybrid_model(N_FEATURES, n_classes=10)
         model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
         model.set_weights(parameters)
         
@@ -150,14 +138,14 @@ class FlowerClient(fl.client.NumPyClient):
             
         executions = tracker.totals.get('executions', 0)
         
-        # 2. Extract payload and force a deep copy so TF doesn't own the memory
+        #Extract payload and force a deep copy so TF doesn't own the memory
         compressed_payload = np.copy(flat_weights[selected_indices])
         
         payload_bytes = len(compressed_payload) * 8
         payload_kb = payload_bytes / 1024
         print(f"[Client {self.cid} - Fit] Uplink Cost: {len(compressed_payload)} params | {payload_bytes} Bytes ({payload_kb:.2f} KB)")
 
-        # 3. Nuke the model cleanly BEFORE returning control to Ray
+        #NUKE
         del model
         tf.keras.backend.clear_session()
         gc.collect()
@@ -167,9 +155,8 @@ class FlowerClient(fl.client.NumPyClient):
     def evaluate(self, parameters, config):
         tf.keras.backend.clear_session()
         
-        # 1. Build and compile locally
-        # ΔΙΟΡΘΩΣΗ: Χρήση N_CLASSES αντί για 10
-        model = build_hybrid_model(N_FEATURES, n_classes=N_CLASSES)
+        #Build and compile locally
+        model = build_hybrid_model(N_FEATURES, n_classes=10)
         model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
         model.set_weights(parameters)
         
@@ -186,7 +173,7 @@ class FlowerClient(fl.client.NumPyClient):
             y_pred = (y_pred_probs > 0.5).astype(int)
             auc_score = roc_auc_score(self.y_test, y_pred_probs)
 
-        # Extract native Python types
+        #Extract native Python types
         f1 = float(f1_score(self.y_test, y_pred, average='macro', zero_division=0))
         precision = float(precision_score(self.y_test, y_pred, average='macro', zero_division=0))
         recall = float(recall_score(self.y_test, y_pred, average='macro', zero_division=0))
@@ -200,7 +187,7 @@ class FlowerClient(fl.client.NumPyClient):
             "executions": int(executions)
         }
 
-        # 2. Nuke the model cleanly
+        #NUKE
         del model
         tf.keras.backend.clear_session()
         gc.collect()
@@ -211,11 +198,8 @@ class FlowerClient(fl.client.NumPyClient):
 # 4. CLIENT FACTORY
 # ==========================================
 def client_fn(context: Context) -> fl.client.Client:
-    # Safely clear the session BEFORE the new client is built
+    #clear
     tf.keras.backend.clear_session()
-
-    # ΔΙΟΡΘΩΣΗ: Αφαιρέθηκε η άσκοπη δημιουργία του Keras model εδώ, 
-    # ώστε να μείνει "καθαρός" ο worker του Ray
     
     cid = context.node_config["partition-id"]
     client_id = int(cid)
@@ -226,7 +210,6 @@ def client_fn(context: Context) -> fl.client.Client:
     X_train, y_train = X_client[:split_idx], y_client[:split_idx]
     X_test, y_test = X_client[split_idx:], y_client[split_idx:]
     
-    # We no longer pass a Keras model into the FlowerClient
     return FlowerClient(cid, X_train, y_train, X_test, y_test).to_client()
 
 # ==========================================

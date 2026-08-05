@@ -8,13 +8,13 @@ Not used in the current version of the code, but kept for reference.
 import numpy as np
 
 
-# Standard Federated Averaging (FedAvg) Baseline for IID data
+#Standard Federated Averaging (FedAvg) Baseline for IID data
 def standard_fedavg(client_weights_list):
    
     avg_weights = []
     num_clients = len(client_weights_list)
     
-    # Iterate over each layer of the model
+    #Iterate over each layer of the model
     for layer_idx in range(len(client_weights_list[0])):
         # Initialize the sum with the first client's layer weights
         layer_sum = client_weights_list[0][layer_idx].copy()
@@ -28,7 +28,7 @@ def standard_fedavg(client_weights_list):
         
     return avg_weights
 
-# Apply decrypted global weights to local client models
+#Apply decrypted global weights to local client models
 def update_client_models(client_models, global_weights):
     #Update local client models with the newly aggregated global weights.
     for model in client_models:

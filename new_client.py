@@ -25,7 +25,7 @@ logger.setLevel(logging.ERROR)
 logger.addFilter(ComplexWarningFilter())
 tf.keras.backend.set_floatx('float64')
 
-# Regular imports
+#Regular imports
 import flwr as fl
 import numpy as np
 import pennylane as qml
@@ -34,7 +34,7 @@ from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_sco
 from src.quantum_models.qnn_pennylane import build_hybrid_model
 from src.federated.new_shared_seed import generate_sparse_mask
 
-# TODO: Replace dummy data with load_femnist_data()
+#TODO: Replace dummy data with load_femnist_data()
 def load_dummy_data():
     X_train = np.random.rand(100, 113) 
     y_train = np.random.randint(0, 2, 100)

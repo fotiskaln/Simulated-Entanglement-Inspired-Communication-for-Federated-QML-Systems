@@ -13,7 +13,8 @@ colorama==0.4.6
 cryptography==42.0.8
 diastatic-malt==2.15.3
 flatbuffers==25.12.19
-flwr==1.8.0
+flwr[simulation]==1.33.0
+flwr-datasets[vision]
 gast==0.7.0
 google-auth==2.56.2
 google-auth-oauthlib==1.4.0
@@ -42,7 +43,7 @@ packaging==26.2
 pathspec==0.12.1
 PennyLane==0.36.0
 PennyLane_Lightning==0.37.0
-protobuf==4.25.9
+protobuf>=5.28.0
 pyasn1==0.6.4
 pyasn1_modules==0.4.2
 pycparser==3.0
