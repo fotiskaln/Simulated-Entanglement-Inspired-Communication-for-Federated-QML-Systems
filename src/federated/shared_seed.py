@@ -1,4 +1,11 @@
-'''import numpy as np
+'''
+
+
+Not used in the current version of the code, but kept for reference.
+
+
+
+import numpy as np
 
 def generate_shared_latent_vector(size, seed=42):
     # Set PRNG seed

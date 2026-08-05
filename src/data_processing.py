@@ -1,3 +1,12 @@
+'''
+
+
+
+Not used in the current version of the code, but kept for reference.
+
+
+
+
 import pandas as pd
 import numpy as np
 from sklearn.preprocessing import MinMaxScaler, StandardScaler
@@ -62,3 +71,7 @@ def split_data_for_clients(X, y, num_clients, test_size=0.2, random_state=42):
         client_splits.append((X_train, X_test, y_train, y_test))
         
     return client_splits
+
+
+
+'''

@@ -1,8 +1,28 @@
-# Suppress TensorFlow warnings
+# ==========================================
+# 1. SETUP, PROTOBUF FIX & THREAD LOCKING
+# ==========================================
 import os
 import logging
 import warnings
+
+# --- PROTOBUF COMPATIBILITY PATCH ---
+# Fixes "AttributeError: 'MessageFactory' object has no attribute 'GetPrototype'"
+# by routing the deprecated Keras call to the new protobuf method.
+try:
+    from google.protobuf.message_factory import MessageFactory
+    def get_message_class(self, descriptor):
+        return self.GetMessageClass(descriptor)
+    MessageFactory.GetPrototype = get_message_class
+except ImportError:
+    pass
+# ------------------------------------
+
 import tensorflow as tf
+import gc
+
+# Κλείδωμα των threads του TensorFlow για αποφυγή Access Violation
+tf.config.threading.set_inter_op_parallelism_threads(1)
+tf.config.threading.set_intra_op_parallelism_threads(1)
 
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2' 
 warnings.filterwarnings("ignore", message=".*complex128.*")
@@ -20,6 +40,7 @@ tf.keras.backend.set_floatx('float64')
 
 # Regular Imports
 import flwr as fl
+from flwr.common import Context
 import numpy as np
 import pennylane as qml
 from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
@@ -28,7 +49,7 @@ from src.quantum_models.qnn_pennylane import build_hybrid_model
 from src.federated.new_shared_seed import generate_sparse_mask
 
 # ==========================================
-# 1. SETUP & DATA (No HuggingFace Dependencies)
+# 2. DATA LOAD 
 # ==========================================
 NUM_CLIENTS = 10
 N_FEATURES = 784  # MNIST 28x28
@@ -65,7 +86,7 @@ def get_mnist_non_iid(num_clients):
 # Load data ONCE globally for all virtual clients
 CLIENT_DATA_SPLITS, GLOBAL_TEST_DATA = get_mnist_non_iid(NUM_CLIENTS)
 
-# Dummy model for shapes (10 classes for MNIST digits 0-9)
+# Dummy model for shapes
 dummy_model = build_hybrid_model(N_FEATURES, n_classes=10)
 dummy_weights = dummy_model.get_weights()
 MODEL_SHAPES = [w.shape for w in dummy_weights]
@@ -73,25 +94,39 @@ TOTAL_PARAMS = sum(np.prod(s) for s in MODEL_SHAPES)
 print(f"[*] Server detected {TOTAL_PARAMS} total parameters in the model.")
 
 # ==========================================
-# 2. FLOWER CLIENT
+# 3. FLOWER CLIENT (Scope-Isolated for Windows/Ray)
 # ==========================================
 class FlowerClient(fl.client.NumPyClient):
-    def __init__(self, cid, model, x_train, y_train, x_test, y_test):
+    def __init__(self, cid, x_train, y_train, x_test, y_test):
         self.cid = cid
-        self.model = model
+        # We NO LONGER store self.model here. 
+        # Holding a TF model in the Ray actor causes the Access Violation on actor reuse.
         self.x_train = x_train
         self.y_train = y_train
         self.x_test = x_test
         self.y_test = y_test
 
     def get_parameters(self, config):
-        return self.model.get_weights()
+        # Build, extract, destroy
+        tf.keras.backend.clear_session()
+        model = build_hybrid_model(N_FEATURES, n_classes=10)
+        weights = model.get_weights()
+        del model
+        tf.keras.backend.clear_session()
+        gc.collect()
+        return weights
 
     def fit(self, parameters, config):
-        self.model.set_weights(parameters)
+        tf.keras.backend.clear_session()
+        
+        # 1. Build and compile the model entirely inside the execution scope
+        model = build_hybrid_model(N_FEATURES, n_classes=10)
+        model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
+        model.set_weights(parameters)
+        
         server_round = config.get("server_round", 1)
         
-        current_weights = self.model.get_weights()
+        current_weights = model.get_weights()
         flat_weights = np.concatenate([w.flatten() for w in current_weights])
         
         activation_rate = 0.2 
@@ -106,20 +141,32 @@ class FlowerClient(fl.client.NumPyClient):
             flat_weights[selected_indices] += learning_updates
             
         executions = tracker.totals.get('executions', 0)
-        compressed_payload = flat_weights[selected_indices]
+        
+        # 2. Extract payload and force a deep copy so TF doesn't own the memory
+        compressed_payload = np.copy(flat_weights[selected_indices])
         
         payload_bytes = len(compressed_payload) * 8
         payload_kb = payload_bytes / 1024
         print(f"[Client {self.cid} - Fit] Uplink Cost: {len(compressed_payload)} params | {payload_bytes} Bytes ({payload_kb:.2f} KB)")
+
+        # 3. Nuke the model cleanly BEFORE returning control to Ray
+        del model
+        tf.keras.backend.clear_session()
+        gc.collect()
         
         return [compressed_payload], len(self.x_train), {"executions": executions}
 
     def evaluate(self, parameters, config):
-        self.model.set_weights(parameters)
+        tf.keras.backend.clear_session()
+        
+        # 1. Build and compile locally
+        model = build_hybrid_model(N_FEATURES, n_classes=10)
+        model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
+        model.set_weights(parameters)
         
         with qml.Tracker() as tracker:
-            loss, accuracy = self.model.evaluate(self.x_test, self.y_test, verbose=0)
-            y_pred_probs = self.model.predict(self.x_test, verbose=0)
+            loss, accuracy = model.evaluate(self.x_test, self.y_test, verbose=0)
+            y_pred_probs = model.predict(self.x_test, verbose=0)
             
         executions = tracker.totals.get('executions', 0)
         
@@ -130,40 +177,48 @@ class FlowerClient(fl.client.NumPyClient):
             y_pred = (y_pred_probs > 0.5).astype(int)
             auc_score = roc_auc_score(self.y_test, y_pred_probs)
 
-        f1 = f1_score(self.y_test, y_pred, average='macro', zero_division=0)
-        precision = precision_score(self.y_test, y_pred, average='macro', zero_division=0)
-        recall = recall_score(self.y_test, y_pred, average='macro', zero_division=0)
+        # Extract native Python types
+        f1 = float(f1_score(self.y_test, y_pred, average='macro', zero_division=0))
+        precision = float(precision_score(self.y_test, y_pred, average='macro', zero_division=0))
+        recall = float(recall_score(self.y_test, y_pred, average='macro', zero_division=0))
         
         metrics_dict = {
             "accuracy": float(accuracy),
-            "f1_score": float(f1),
-            "precision": float(precision),
-            "recall": float(recall),
+            "f1_score": f1,
+            "precision": precision,
+            "recall": recall,
             "auc": float(auc_score),
             "executions": int(executions)
         }
+
+        # 2. Nuke the model cleanly
+        del model
+        tf.keras.backend.clear_session()
+        gc.collect()
         
         return float(loss), len(self.x_test), metrics_dict
 
 # ==========================================
-# 3. CLIENT FACTORY
+# 4. CLIENT FACTORY
 # ==========================================
-def client_fn(cid: str) -> fl.client.Client:
+def client_fn(context: Context) -> fl.client.Client:
+    # Safely clear the session BEFORE the new client is built
+    tf.keras.backend.clear_session()
+    
+    cid = context.node_config["partition-id"]
     client_id = int(cid)
+    
     X_client, y_client = CLIENT_DATA_SPLITS[client_id]
     
     split_idx = int(len(X_client) * 0.8)
     X_train, y_train = X_client[:split_idx], y_client[:split_idx]
     X_test, y_test = X_client[split_idx:], y_client[split_idx:]
     
-    # Needs n_classes=10 for MNIST
-    model = build_hybrid_model(N_FEATURES, n_classes=10)
-    model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
-    
-    return FlowerClient(cid, model, X_train, y_train, X_test, y_test).to_client()
+    # We no longer pass a Keras model into the FlowerClient
+    return FlowerClient(cid, X_train, y_train, X_test, y_test).to_client()
 
 # ==========================================
-# 4. SERVER STRATEGY
+# 5. SERVER STRATEGY
 # ==========================================
 class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
     def __init__(self, total_params, model_shapes, activation_rate=0.2, **kwargs):
@@ -225,7 +280,7 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
         return fl.common.ndarrays_to_parameters(unflattened_weights), {}
 
 # ==========================================
-# 5. START SIMULATION
+# 6. START SIMULATION (RAY STRICT RESTRICTION)
 # ==========================================
 if __name__ == "__main__":
     strategy = SeedSynchronizedStrategy(
@@ -246,5 +301,6 @@ if __name__ == "__main__":
         num_clients=NUM_CLIENTS,
         config=fl.server.ServerConfig(num_rounds=5),
         strategy=strategy,
-        client_resources={"num_cpus": 1.0, "num_gpus": 0.0} 
+        client_resources={"num_cpus": 1.0, "num_gpus": 0.0},
+        ray_init_args={"num_cpus": 1}
     )

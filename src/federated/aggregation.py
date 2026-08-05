@@ -1,3 +1,10 @@
+'''
+
+
+Not used in the current version of the code, but kept for reference. 
+
+
+
 import numpy as np
 
 
@@ -33,3 +40,5 @@ def update_client_models(client_models, global_weights):
                 num_params = len(layer.get_weights())
                 layer.set_weights(global_weights[weight_idx : weight_idx + num_params])
                 weight_idx += num_params
+
+'''

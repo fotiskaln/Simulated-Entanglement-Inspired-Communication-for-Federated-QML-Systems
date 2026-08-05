@@ -1,3 +1,11 @@
+'''
+
+
+Not used in the current version of the code, but kept for reference.
+
+
+
+
 import flwr as fl
 import numpy as np
 from flwr.server.strategy import FedAvg
@@ -102,3 +110,6 @@ def start_server():
 
 if __name__ == "__main__":
     start_server()
+
+    
+'''
