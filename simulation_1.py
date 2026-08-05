@@ -5,9 +5,7 @@ import os
 import logging
 import warnings
 
-# --- PROTOBUF COMPATIBILITY PATCH ---
-# Fixes "AttributeError: 'MessageFactory' object has no attribute 'GetPrototype'"
-# by routing the deprecated Keras call to the new protobuf method.
+# Fixes Attribute error
 try:
     from google.protobuf.message_factory import MessageFactory
     def get_message_class(self, descriptor):
@@ -20,7 +18,7 @@ except ImportError:
 import tensorflow as tf
 import gc
 
-# Κλείδωμα των threads του TensorFlow για αποφυγή Access Violation
+#Escape TensorFlow's multithreading to avoid Access Violation on Windows/Ray
 tf.config.threading.set_inter_op_parallelism_threads(1)
 tf.config.threading.set_intra_op_parallelism_threads(1)
 
@@ -38,7 +36,7 @@ logger.setLevel(logging.ERROR)
 logger.addFilter(ComplexWarningFilter())
 tf.keras.backend.set_floatx('float64')
 
-# Regular Imports
+#Regular Imports
 import flwr as fl
 from flwr.common import Context
 import numpy as np
@@ -83,7 +81,7 @@ def get_mnist_non_iid(num_clients):
         
     return client_data, (X_test, y_test)
 
-# Load data ONCE globally for all virtual clients
+#Load the non-IID MNIST data splits for clients and the global test set
 CLIENT_DATA_SPLITS, GLOBAL_TEST_DATA = get_mnist_non_iid(NUM_CLIENTS)
 
 # Dummy model for shapes
@@ -99,8 +97,6 @@ print(f"[*] Server detected {TOTAL_PARAMS} total parameters in the model.")
 class FlowerClient(fl.client.NumPyClient):
     def __init__(self, cid, x_train, y_train, x_test, y_test):
         self.cid = cid
-        # We NO LONGER store self.model here. 
-        # Holding a TF model in the Ray actor causes the Access Violation on actor reuse.
         self.x_train = x_train
         self.y_train = y_train
         self.x_test = x_test
@@ -119,7 +115,7 @@ class FlowerClient(fl.client.NumPyClient):
     def fit(self, parameters, config):
         tf.keras.backend.clear_session()
         
-        # 1. Build and compile the model entirely inside the execution scope
+        #Build and compile the model entirely inside the execution scope
         model = build_hybrid_model(N_FEATURES, n_classes=10)
         model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
         model.set_weights(parameters)
@@ -142,14 +138,14 @@ class FlowerClient(fl.client.NumPyClient):
             
         executions = tracker.totals.get('executions', 0)
         
-        # 2. Extract payload and force a deep copy so TF doesn't own the memory
+        #Extract payload and force a deep copy so TF doesn't own the memory
         compressed_payload = np.copy(flat_weights[selected_indices])
         
         payload_bytes = len(compressed_payload) * 8
         payload_kb = payload_bytes / 1024
         print(f"[Client {self.cid} - Fit] Uplink Cost: {len(compressed_payload)} params | {payload_bytes} Bytes ({payload_kb:.2f} KB)")
 
-        # 3. Nuke the model cleanly BEFORE returning control to Ray
+        #NUKE
         del model
         tf.keras.backend.clear_session()
         gc.collect()
@@ -159,7 +155,7 @@ class FlowerClient(fl.client.NumPyClient):
     def evaluate(self, parameters, config):
         tf.keras.backend.clear_session()
         
-        # 1. Build and compile locally
+        #Build and compile locally
         model = build_hybrid_model(N_FEATURES, n_classes=10)
         model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
         model.set_weights(parameters)
@@ -177,7 +173,7 @@ class FlowerClient(fl.client.NumPyClient):
             y_pred = (y_pred_probs > 0.5).astype(int)
             auc_score = roc_auc_score(self.y_test, y_pred_probs)
 
-        # Extract native Python types
+        #Extract native Python types
         f1 = float(f1_score(self.y_test, y_pred, average='macro', zero_division=0))
         precision = float(precision_score(self.y_test, y_pred, average='macro', zero_division=0))
         recall = float(recall_score(self.y_test, y_pred, average='macro', zero_division=0))
@@ -191,7 +187,7 @@ class FlowerClient(fl.client.NumPyClient):
             "executions": int(executions)
         }
 
-        # 2. Nuke the model cleanly
+        #NUKE
         del model
         tf.keras.backend.clear_session()
         gc.collect()
@@ -202,7 +198,7 @@ class FlowerClient(fl.client.NumPyClient):
 # 4. CLIENT FACTORY
 # ==========================================
 def client_fn(context: Context) -> fl.client.Client:
-    # Safely clear the session BEFORE the new client is built
+    #clear
     tf.keras.backend.clear_session()
     
     cid = context.node_config["partition-id"]
@@ -214,7 +210,6 @@ def client_fn(context: Context) -> fl.client.Client:
     X_train, y_train = X_client[:split_idx], y_client[:split_idx]
     X_test, y_test = X_client[split_idx:], y_client[split_idx:]
     
-    # We no longer pass a Keras model into the FlowerClient
     return FlowerClient(cid, X_train, y_train, X_test, y_test).to_client()
 
 # ==========================================
