@@ -69,7 +69,6 @@ class SeedSynchronizedStrategy(FedAvg):
         self.global_weights = weighted_sum
         
         #Reconstruct the original shapes of the Keras layers
-        #Keras would crash if we sent it a 1D array. So we reshape it back.
         unflattened_weights = []
         current_index = 0
         for shape in self.model_shapes:
