@@ -1,3 +1,14 @@
+'''
+
+
+Not used in the current version of the code, but kept for reference. 
+
+
+
+
+
+
+
 # ==========================================
 # 1. SETUP, PROTOBUF FIX & THREAD LOCKING
 # ==========================================
@@ -5,7 +16,7 @@ import os
 import logging
 import warnings
 
-# Fixes Attribute error
+# --- PROTOBUF COMPATIBILITY PATCH ---
 try:
     from google.protobuf.message_factory import MessageFactory
     def get_message_class(self, descriptor):
@@ -18,7 +29,7 @@ except ImportError:
 import tensorflow as tf
 import gc
 
-#Escape TensorFlow's multithreading to avoid Access Violation on Windows/Ray
+# Lock TensorFlow threads to prevent Access Violation during Ray actor reuse
 tf.config.threading.set_inter_op_parallelism_threads(1)
 tf.config.threading.set_intra_op_parallelism_threads(1)
 
@@ -36,63 +47,58 @@ logger.setLevel(logging.ERROR)
 logger.addFilter(ComplexWarningFilter())
 tf.keras.backend.set_floatx('float64')
 
-#Regular Imports
+# Regular Imports
 import flwr as fl
 from flwr.common import Context
 import numpy as np
 import pennylane as qml
 from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
+from flwr_datasets import FederatedDataset
 
 from src.quantum_models.qnn_pennylane import build_hybrid_model
 from src.federated.new_shared_seed import generate_sparse_mask
 
 # ==========================================
-# 2. DATA LOAD 
+# 2. DATA LOAD & CONSTANTS
 # ==========================================
 NUM_CLIENTS = 10
-N_FEATURES = 784  # MNIST 28x28
+N_FEATURES = 784  # 28x28 pixels
+NUM_CLASSES = 62  # WARNING: FEMNIST has 62 classes (10 digits + 52 letters)
 
-def get_mnist_non_iid(num_clients):
-    print("[*] Downloading/Loading native MNIST via Keras...")
-    (X_train, y_train), (X_test, y_test) = tf.keras.datasets.mnist.load_data()
-    
-    # Flatten images to 1D arrays and normalize
-    X_train = X_train.reshape(-1, N_FEATURES).astype('float64') / 255.0
-    X_test = X_test.reshape(-1, N_FEATURES).astype('float64') / 255.0
-    
-    # Sort to create non-IID distribution
-    sort_indices = np.argsort(y_train)
-    X_sorted = X_train[sort_indices]
-    y_sorted = y_train[sort_indices]
-    
-    client_size = len(y_train) // num_clients
-    client_data = []
-    
-    for i in range(num_clients):
-        start_idx = i * client_size
-        end_idx = start_idx + client_size if i < num_clients - 1 else len(y_train)
-        
-        X_c = X_sorted[start_idx:end_idx]
-        y_c = y_sorted[start_idx:end_idx]
-        
-        # Local shuffle to avoid perfectly sorted batches
-        shuffle_idx = np.random.permutation(len(y_c))
-        client_data.append((X_c[shuffle_idx], y_c[shuffle_idx]))
-        
-    return client_data, (X_test, y_test)
-
-#Load the non-IID MNIST data splits for clients and the global test set
-CLIENT_DATA_SPLITS, GLOBAL_TEST_DATA = get_mnist_non_iid(NUM_CLIENTS)
+print("[*] Downloading/Loading FEMNIST via flwr_datasets...")
+# Load the dataset. FEMNIST is inherently non-IID by writer.
+fds = FederatedDataset(dataset="flwrlabs/femnist", partitioners={"train": NUM_CLIENTS})
 
 # Dummy model for shapes
-dummy_model = build_hybrid_model(N_FEATURES, n_classes=10)
+dummy_model = build_hybrid_model(N_FEATURES, n_classes=NUM_CLASSES)
 dummy_weights = dummy_model.get_weights()
 MODEL_SHAPES = [w.shape for w in dummy_weights]
 TOTAL_PARAMS = sum(np.prod(s) for s in MODEL_SHAPES)
 print(f"[*] Server detected {TOTAL_PARAMS} total parameters in the model.")
 
 # ==========================================
-# 3. FLOWER CLIENT (Scope-Isolated for Windows/Ray)
+# 3. METRICS AGGREGATION FUNCTION (SERVER)
+# ==========================================
+def aggregate_metrics(metrics):
+    """
+    This function receives metrics from all clients
+    and calculates their weighted average to be printed in the terminal.
+    """
+    if not metrics:
+        return {}
+    
+    # metrics format: List of tuples -> (num_examples, metrics_dict)
+    total_examples = sum([num_examples for num_examples, _ in metrics])
+    
+    agg_metrics = {}
+    for key in metrics[0][1].keys():
+        # Calculate weighted average for each metric (f1, auc, accuracy, etc.)
+        agg_metrics[key] = sum([m[key] * num for num, m in metrics]) / total_examples
+        
+    return agg_metrics
+
+# ==========================================
+# 4. FLOWER CLIENT (Scope-Isolated)
 # ==========================================
 class FlowerClient(fl.client.NumPyClient):
     def __init__(self, cid, x_train, y_train, x_test, y_test):
@@ -103,9 +109,8 @@ class FlowerClient(fl.client.NumPyClient):
         self.y_test = y_test
 
     def get_parameters(self, config):
-        # Build, extract, destroy
         tf.keras.backend.clear_session()
-        model = build_hybrid_model(N_FEATURES, n_classes=10)
+        model = build_hybrid_model(N_FEATURES, n_classes=NUM_CLASSES)
         weights = model.get_weights()
         del model
         tf.keras.backend.clear_session()
@@ -115,16 +120,14 @@ class FlowerClient(fl.client.NumPyClient):
     def fit(self, parameters, config):
         tf.keras.backend.clear_session()
         
-        #Build and compile the model entirely inside the execution scope
-        model = build_hybrid_model(N_FEATURES, n_classes=10)
+        # 1. Build & Compile (with 62 classes for FEMNIST)
+        model = build_hybrid_model(N_FEATURES, n_classes=NUM_CLASSES)
         model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
         model.set_weights(parameters)
         
         server_round = config.get("server_round", 1)
         
-        current_weights = model.get_weights()
-        flat_weights = np.concatenate([w.flatten() for w in current_weights])
-        
+        # Shared Seed / Mask Generation
         activation_rate = 0.2 
         mask, selected_indices = generate_sparse_mask(
             seed=server_round, 
@@ -132,20 +135,24 @@ class FlowerClient(fl.client.NumPyClient):
             activation_rate=activation_rate
         )
         
+        # 2. REAL TRAINING (Replacing random noise)
         with qml.Tracker() as tracker:
-            learning_updates = np.random.normal(0, 0.01, size=len(selected_indices))
-            flat_weights[selected_indices] += learning_updates
+            model.fit(self.x_train, self.y_train, epochs=1, batch_size=32, verbose=0)
             
         executions = tracker.totals.get('executions', 0)
         
-        #Extract payload and force a deep copy so TF doesn't own the memory
-        compressed_payload = np.copy(flat_weights[selected_indices])
+        # Extract the new (trained) weights
+        trained_weights = model.get_weights()
+        flat_trained_weights = np.concatenate([w.flatten() for w in trained_weights])
+        
+        # 3. Extract Payload (Send ONLY the weights allowed by the mask)
+        compressed_payload = np.copy(flat_trained_weights[selected_indices])
         
         payload_bytes = len(compressed_payload) * 8
         payload_kb = payload_bytes / 1024
         print(f"[Client {self.cid} - Fit] Uplink Cost: {len(compressed_payload)} params | {payload_bytes} Bytes ({payload_kb:.2f} KB)")
 
-        #NUKE
+        # 4. Memory Cleanup
         del model
         tf.keras.backend.clear_session()
         gc.collect()
@@ -155,8 +162,7 @@ class FlowerClient(fl.client.NumPyClient):
     def evaluate(self, parameters, config):
         tf.keras.backend.clear_session()
         
-        #Build and compile locally
-        model = build_hybrid_model(N_FEATURES, n_classes=10)
+        model = build_hybrid_model(N_FEATURES, n_classes=NUM_CLASSES)
         model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
         model.set_weights(parameters)
         
@@ -166,14 +172,16 @@ class FlowerClient(fl.client.NumPyClient):
             
         executions = tracker.totals.get('executions', 0)
         
-        if y_pred_probs.shape[1] > 1: 
-            y_pred = np.argmax(y_pred_probs, axis=1)
+        # Safeguard for multiclass (62-class FEMNIST)
+        y_pred = np.argmax(y_pred_probs, axis=1)
+        
+        # In multiclass, standard ROC AUC needs adjustments; defaulting to OVR
+        try:
+            auc_score = roc_auc_score(self.y_test, y_pred_probs, multi_class='ovr')
+        except:
             auc_score = 0.0 
-        else: 
-            y_pred = (y_pred_probs > 0.5).astype(int)
-            auc_score = roc_auc_score(self.y_test, y_pred_probs)
 
-        #Extract native Python types
+        # Calculate metrics
         f1 = float(f1_score(self.y_test, y_pred, average='macro', zero_division=0))
         precision = float(precision_score(self.y_test, y_pred, average='macro', zero_division=0))
         recall = float(recall_score(self.y_test, y_pred, average='macro', zero_division=0))
@@ -184,10 +192,9 @@ class FlowerClient(fl.client.NumPyClient):
             "precision": precision,
             "recall": recall,
             "auc": float(auc_score),
-            "executions": int(executions)
+            "executions": float(executions)
         }
 
-        #NUKE
         del model
         tf.keras.backend.clear_session()
         gc.collect()
@@ -195,25 +202,41 @@ class FlowerClient(fl.client.NumPyClient):
         return float(loss), len(self.x_test), metrics_dict
 
 # ==========================================
-# 4. CLIENT FACTORY
+# 5. CLIENT FACTORY (Loads FEMNIST partitions)
 # ==========================================
 def client_fn(context: Context) -> fl.client.Client:
-    #clear
+    # --- FIX: Silence the complex128 warning inside the Ray Worker ---
+    class WorkerComplexWarningFilter(logging.Filter):
+        def filter(self, record):
+            return 'complex128 to an incompatible dtype float64' not in record.getMessage()
+
+    tf_logger = tf.get_logger()
+    # Remove old filters to prevent duplicates, then add ours
+    for f in tf_logger.filters[:]:
+        tf_logger.removeFilter(f)
+    tf_logger.addFilter(WorkerComplexWarningFilter())
+
+    # -----------------------------------------------------------------
+
     tf.keras.backend.clear_session()
     
     cid = context.node_config["partition-id"]
     client_id = int(cid)
     
-    X_client, y_client = CLIENT_DATA_SPLITS[client_id]
+    # Load local data from the FEMNIST dataset
+    partition = fds.load_partition(client_id, "train")
+    partition.set_format("numpy")
+    
+    X_client = np.array(partition["image"]).reshape(-1, N_FEATURES).astype('float64') / 255.0
+    y_client = np.array(partition["character"])
     
     split_idx = int(len(X_client) * 0.8)
     X_train, y_train = X_client[:split_idx], y_client[:split_idx]
     X_test, y_test = X_client[split_idx:], y_client[split_idx:]
     
     return FlowerClient(cid, X_train, y_train, X_test, y_test).to_client()
-
 # ==========================================
-# 5. SERVER STRATEGY
+# 6. SERVER STRATEGY
 # ==========================================
 class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
     def __init__(self, total_params, model_shapes, activation_rate=0.2, **kwargs):
@@ -275,7 +298,7 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
         return fl.common.ndarrays_to_parameters(unflattened_weights), {}
 
 # ==========================================
-# 6. START SIMULATION (RAY STRICT RESTRICTION)
+# 7. START SIMULATION (RAY STRICT RESTRICTION)
 # ==========================================
 if __name__ == "__main__":
     strategy = SeedSynchronizedStrategy(
@@ -286,7 +309,9 @@ if __name__ == "__main__":
         fraction_evaluate=0.5,
         min_fit_clients=2,
         min_evaluate_clients=2,
-        min_available_clients=NUM_CLIENTS
+        min_available_clients=NUM_CLIENTS,
+        # Add the function to print the metrics!
+        evaluate_metrics_aggregation_fn=aggregate_metrics 
     )
     
     print(f"[*] Starting Flower Simulation with {NUM_CLIENTS} clients...")
@@ -299,3 +324,5 @@ if __name__ == "__main__":
         client_resources={"num_cpus": 1.0, "num_gpus": 0.0},
         ray_init_args={"num_cpus": 1}
     )
+
+'''

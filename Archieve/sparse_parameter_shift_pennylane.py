@@ -1,3 +1,9 @@
+'''
+
+Not used in the current version of the code, but kept for reference. 
+
+
+
 import numpy as np
 
 def sparse_parameter_shift(qnode, data_input, weights, mask):
@@ -24,3 +30,6 @@ def sparse_parameter_shift(qnode, data_input, weights, mask):
         gradients[i] = (res_plus - res_minus) / 2.0
         
     return gradients
+
+
+'''
