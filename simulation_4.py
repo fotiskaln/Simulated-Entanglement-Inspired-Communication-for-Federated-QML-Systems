@@ -5,6 +5,10 @@ import os
 import logging
 import warnings
 
+# --- FORCE STRICT CPU-ONLY MODE ---
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+# ----------------------------------
+
 # --- PROTOBUF COMPATIBILITY PATCH ---
 try:
     from google.protobuf.message_factory import MessageFactory
