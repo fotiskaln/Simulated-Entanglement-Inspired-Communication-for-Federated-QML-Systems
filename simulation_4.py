@@ -43,31 +43,48 @@ import pennylane as qml
 from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
 from flwr_datasets import FederatedDataset
 
-# ΠΡΟΣΟΧΗ: Φορτώνουμε το classic pennylane script με το parameter-shift
-from src.quantum_models.qnn_pennylane import build_hybrid_model
+# ATTENTION: Load the classic pennylane script with parameter-shift
 from src.federated.new_shared_seed import generate_sparse_mask
+
 
 # ==========================================
 # 2. DATA LOAD & CONSTANTS
 # ==========================================
 NUM_CLIENTS = 10
 N_FEATURES = 784  # 28x28 pixels
-NUM_CLASSES = 62  # FEMNIST has 62 classes (10 digits + 52 letters)
+NUM_CLASSES = 62  # FEMNIST has 62 classes
 
 print("[*] Downloading/Loading FEMNIST via flwr_datasets...")
 fds = FederatedDataset(dataset="flwrlabs/femnist", partitioners={"train": NUM_CLIENTS})
 
-# Dummy model for shapes
-dummy_model = build_hybrid_model(N_FEATURES, n_classes=NUM_CLASSES)
-dummy_weights = dummy_model.get_weights()
-MODEL_SHAPES = [w.shape for w in dummy_weights]
-TOTAL_PARAMS = sum(np.prod(s) for s in MODEL_SHAPES)
-print(f"[*] Server detected {TOTAL_PARAMS} total parameters in the hybrid model.")
+# Instead of build_hybrid_model, initialize the standalone layers
+from src.quantum_models.qnn_pennylane import build_feature_extractor, build_classifier, qnode
 
-# Clean up initial temporary dummy model
-del dummy_model
-tf.keras.backend.clear_session()
-gc.collect()
+temp_fe = build_feature_extractor(N_FEATURES)
+temp_cl = build_classifier(NUM_CLASSES)
+
+temp_cl.build((None, 3))
+
+# Manual shape definition (Layer 1 W, Layer 1 b, Quantum W, Layer 2 W, Layer 2 b)
+MODEL_SHAPES = [
+    temp_fe.layers[0].kernel.shape,
+    temp_fe.layers[0].bias.shape,
+    (32,), # Quantum Parameters (32)
+    temp_cl.layers[0].kernel.shape,
+    temp_cl.layers[0].bias.shape
+]
+
+# Initialize dummy weights (Only for Server setup)
+dummy_weights = [
+    temp_fe.layers[0].kernel.numpy().flatten(),
+    temp_fe.layers[0].bias.numpy().flatten(),
+    np.random.uniform(0, 2*np.pi, 32).flatten(),
+    temp_cl.layers[0].kernel.numpy().flatten(),
+    temp_cl.layers[0].bias.numpy().flatten()
+]
+
+TOTAL_PARAMS = sum(np.prod(s) for s in MODEL_SHAPES)
+print(f"[*] Server detected {TOTAL_PARAMS} total parameters in the decoupled hybrid model.")
 
 # ==========================================
 # 3. METRICS AGGREGATION FUNCTION (SERVER)
@@ -90,8 +107,9 @@ def aggregate_metrics(metrics):
         
     return agg_metrics
 
+
 # ==========================================
-# 4. FLOWER CLIENT (Persistent Graph Instance)
+# 4. FLOWER CLIENT (Decoupled & Stateless)
 # ==========================================
 class FlowerClient(fl.client.NumPyClient):
     def __init__(self, cid, x_train, y_train, x_test, y_test):
@@ -101,77 +119,138 @@ class FlowerClient(fl.client.NumPyClient):
         self.x_test = x_test
         self.y_test = y_test
         
-        self.model = build_hybrid_model(N_FEATURES, n_classes=NUM_CLASSES)
+        # Initialize current parameters based on globals (flat array)
+        self.current_weights = np.concatenate(dummy_weights)
 
     def get_parameters(self, config):
-        return self.model.get_weights()
+        return [self.current_weights]
 
     def fit(self, parameters, config):
-        self.model.set_weights(parameters)
+        # The Server sends the parameter array
+        self.current_weights = parameters[0]
         
         server_round = config.get("server_round", 1)
         activation_rate = 0.2 
         
-        # Generate Synchronized Mask based on entanglement-inspired logic
+        # 1. Generate Synchronized Mask 
         mask, selected_indices = generate_sparse_mask(
             seed=server_round, 
             total_params=TOTAL_PARAMS, 
             activation_rate=activation_rate
         )
         
+        # Find the inactive indices (The 80% that freezes)
+        inactive_indices = np.setdiff1d(np.arange(TOTAL_PARAMS), selected_indices)
+        
+        # 2. Prepare Tensors for Dynamic Stitching
+        idx_active = tf.reshape(tf.constant(selected_indices, dtype=tf.int32), [-1, 1])
+        idx_inactive = tf.reshape(tf.constant(inactive_indices, dtype=tf.int32), [-1, 1])
+        
+        # ACTIVE WEIGHTS (tf.Variable - Gradients are calculated)
+        active_vars = tf.Variable(self.current_weights[selected_indices], dtype=tf.float64)
+        # INACTIVE WEIGHTS (tf.constant - PennyLane ignores them!)
+        frozen_consts = tf.constant(self.current_weights[inactive_indices], dtype=tf.float64)
+
         optimizer = tf.keras.optimizers.Adam(learning_rate=0.01)
         loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
         
         batch_size = 32
         dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train)).batch(batch_size)
         
-        # Custom Training Loop applying the sparse mask
         with qml.Tracker() as tracker:
             for x_batch, y_batch in dataset:
                 with tf.GradientTape() as tape:
-                    logits = self.model(x_batch, training=True)
+                    # A. Dynamic Stitching on the flat array
+                    full_params = tf.tensor_scatter_nd_update(
+                        tf.zeros(TOTAL_PARAMS, dtype=tf.float64), idx_active, active_vars
+                    )
+                    full_params = tf.tensor_scatter_nd_update(
+                        full_params, idx_inactive, frozen_consts
+                    )
+                    
+                    # B. Unflatten to the original shapes (MODEL_SHAPES)
+                    unflattened = []
+                    curr = 0
+                    for shape in MODEL_SHAPES:
+                        size = tf.reduce_prod(shape)
+                        unflattened.append(tf.reshape(full_params[curr:curr+size], shape))
+                        curr += size
+                    
+                    # C. Stateless Forward Pass (Direct mathematical operations)
+                    # Dense 1
+                    features = tf.matmul(x_batch, unflattened[0]) + unflattened[1]
+                    features = tf.nn.relu(features)
+                    
+                    # Quantum Layer (Using map_fn to iterate over the batch)
+                    q_weights = unflattened[2]
+                    
+                    # EXPLICITLY stack the python list into a Tensor and declare the output signature
+                    q_outputs = tf.map_fn(
+                        lambda x: tf.stack(qnode(x, q_weights)), 
+                        features,
+                        fn_output_signature=tf.float64
+                    )
+                    
+                    # Dense 2
+                    logits = tf.matmul(q_outputs, unflattened[3]) + unflattened[4]
+                    logits = tf.nn.softmax(logits)
+                    
+                    # D. Loss Calculation
                     loss_value = loss_fn(y_batch, logits)
                 
-                # Υπολογισμός των gradients από το TensorFlow/PennyLane
-                grads = tape.gradient(loss_value, self.model.trainable_weights)
+                # 3. Request gradients STRICTLY AND ONLY for active_vars
+                grads = tape.gradient(loss_value, active_vars)
                 
-                sparse_grads = []
-                current_idx = 0
+                # 4. Apply optimizer
+                optimizer.apply_gradients(zip([grads], [active_vars]))
                 
-                # Εφαρμογή της μάσκας: Μηδενισμός των ανενεργών gradients
-                for grad, weight in zip(grads, self.model.trainable_weights):
-                    flat_size = np.prod(weight.shape)
-                    layer_mask_1d = mask[current_idx : current_idx + flat_size]
-                    layer_mask = tf.reshape(tf.constant(layer_mask_1d, dtype=grad.dtype), weight.shape)
-                    
-                    sparse_grads.append(grad * layer_mask)
-                    current_idx += flat_size
-                    
-                # Εφαρμόζουμε μόνο τα επιλεγμένα gradients
-                optimizer.apply_gradients(zip(sparse_grads, self.model.trainable_weights))
-                
+        # 5. Update local storage with the newly trained active weights
+        updated_active = active_vars.numpy()
+        self.current_weights[selected_indices] = updated_active
+        
         executions = tracker.totals.get('executions', 0)
         
-        # Εξαγωγή μόνο των ενεργών παραμέτρων για να σταλούν στον server
-        trained_weights = self.model.get_weights()
-        flat_trained_weights = np.concatenate([w.flatten() for w in trained_weights])
-        compressed_payload = np.copy(flat_trained_weights[selected_indices])
+        # Extract the Payload (Using the exact same network saving logic)
+        compressed_payload = np.copy(updated_active)
         
         payload_bytes = len(compressed_payload) * 8
         payload_kb = payload_bytes / 1024
-        print(f"[Client {self.cid} - Fit] Uplink Cost: {len(compressed_payload)} params | {payload_bytes} Bytes ({payload_kb:.2f} KB)")
+        print(f"[Client {self.cid} - Fit] Uplink Cost: {len(compressed_payload)} params | {payload_bytes} Bytes ({payload_kb:.2f} KB) | Executions: {executions}")
 
         return [compressed_payload], len(self.x_train), {"executions": float(executions)}
 
     def evaluate(self, parameters, config):
-        self.model.set_weights(parameters)
+        # Evaluation must also be stateless, as self.model does not exist
+        self.current_weights = parameters[0]
         
-        with qml.Tracker() as tracker:
-            loss, accuracy = self.model.evaluate(self.x_test, self.y_test, verbose=0)
-            y_pred_probs = self.model.predict(self.x_test, verbose=0)
+        unflattened = []
+        curr = 0
+        for shape in MODEL_SHAPES:
+            size = np.prod(shape)
+            unflattened.append(self.current_weights[curr:curr+size].reshape(shape))
+            curr += size
             
-        executions = tracker.totals.get('executions', 0)
+        loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
+        
+        # Forward pass on the entire Test Set (Without GradientTape)
+        features = tf.matmul(self.x_test, tf.constant(unflattened[0], dtype=tf.float64)) + tf.constant(unflattened[1], dtype=tf.float64)
+        features = tf.nn.relu(features)
+        
+        q_weights = tf.constant(unflattened[2], dtype=tf.float64)
+        q_outputs = tf.map_fn(
+            lambda x: tf.stack(qnode(x, q_weights)), 
+            features,
+            fn_output_signature=tf.float64
+        )
+        
+        logits = tf.matmul(q_outputs, tf.constant(unflattened[3], dtype=tf.float64)) + tf.constant(unflattened[4], dtype=tf.float64)
+        y_pred_probs = tf.nn.softmax(logits).numpy()
+        
+        loss = loss_fn(self.y_test, y_pred_probs).numpy()
         y_pred = np.argmax(y_pred_probs, axis=1)
+        
+        # (The previous F1, Precision, Recall, AUC calculations remain intact here)
+        accuracy = np.mean(y_pred == self.y_test)
         
         try:
             auc_score = roc_auc_score(self.y_test, y_pred_probs, multi_class='ovr')
@@ -188,7 +267,7 @@ class FlowerClient(fl.client.NumPyClient):
             "precision": precision,
             "recall": recall,
             "auc": float(auc_score),
-            "executions": float(executions)
+            "executions": 0.0 # Do not track executions during eval
         }
 
         return float(loss), len(self.x_test), metrics_dict
@@ -214,11 +293,11 @@ def client_fn(context: Context) -> fl.client.Client:
         X_test, y_test = X_client[split_idx:], y_client[split_idx:]
         
         # ---------------------------------------------------------
-        # ΠΡΟΣΘΗΚΗ ΓΙΑ DEBUGGING & HARDWARE LIMITATIONS
+        # ADDITION FOR DEBUGGING & HARDWARE LIMITATIONS
         # ---------------------------------------------------------
-        DEBUG_LIMIT = 32  # Βάλε 32 (δηλαδή ακριβώς 1 batch) ή 64 εικόνες
-        X_train, y_train = X_train[:DEBUG_LIMIT], y_train[:DEBUG_LIMIT]
-        X_test, y_test = X_test[:DEBUG_LIMIT], y_test[:DEBUG_LIMIT]
+        #DEBUG_LIMIT = 32  # Set to 32 (exactly 1 batch) or 64 images
+        #X_train, y_train = X_train[:DEBUG_LIMIT], y_train[:DEBUG_LIMIT]
+        #X_test, y_test = X_test[:DEBUG_LIMIT], y_test[:DEBUG_LIMIT]
         # ---------------------------------------------------------
 
         CLIENT_DATA_CACHE[client_id] = (X_train, y_train, X_test, y_test)
@@ -241,15 +320,8 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
         self.global_weights = flat_initial
 
     def initialize_parameters(self, client_manager):
-        unflattened_weights = []
-        current_index = 0
-        for shape in self.model_shapes:
-            size = int(np.prod(shape))
-            layer_weights = self.global_weights[current_index : current_index + size].reshape(shape)
-            unflattened_weights.append(layer_weights)
-            current_index += size
-            
-        return fl.common.ndarrays_to_parameters(unflattened_weights)
+        # OPTIMIZED: Send the single flat array directly to the clients
+        return fl.common.ndarrays_to_parameters([self.global_weights])
 
     def configure_fit(self, server_round, parameters, client_manager):
         config = {"server_round": server_round}
@@ -275,21 +347,16 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
         
         aggregated_sparse_payload = np.zeros(len(selected_indices), dtype=np.float64)
         for _, fit_res in results:
+            # Client sends back [compressed_payload], so we grab index 0
             compressed_payload = fl.common.parameters_to_ndarrays(fit_res.parameters)[0]
             weight = fit_res.num_examples / total_examples
             aggregated_sparse_payload += compressed_payload * weight
 
+        # Update the global flat array directly
         self.global_weights[selected_indices] = aggregated_sparse_payload
         
-        unflattened_weights = []
-        current_index = 0
-        for shape in self.model_shapes:
-            size = int(np.prod(shape))
-            layer_weights = self.global_weights[current_index : current_index + size].reshape(shape)
-            unflattened_weights.append(layer_weights)
-            current_index += size
-        
-        return fl.common.ndarrays_to_parameters(unflattened_weights), {}
+        # OPTIMIZED: Return the updated flat array, bypassing the unflattening overhead
+        return fl.common.ndarrays_to_parameters([self.global_weights]), {}
 
 # ==========================================
 # 7. START SIMULATION

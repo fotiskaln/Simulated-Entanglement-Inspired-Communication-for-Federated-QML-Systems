@@ -2,9 +2,7 @@ import pennylane as qml
 import numpy as np
 import tensorflow as tf
 
-from tensorflow.keras.models import Sequential
-from tensorflow.keras.layers import Dense
-from tensorflow.keras.optimizers import Adam
+# Δεν χρειαζόμαστε πλέον imports από tensorflow.keras.models / layers / optimizers
 
 tf.keras.backend.set_floatx('float64')
 
@@ -76,35 +74,39 @@ def custom_layer(weights, n_qubits):
 
     return index
 
-@qml.qnode(dev, diff_method="parameter-shift")
+# ΣΗΜΑΝΤΙΚΟ: Προσθήκη interface="tf" για εγγενή συνεργασία με το GradientTape
+@qml.qnode(dev, interface="tf", diff_method="parameter-shift")
 def qnode(inputs, weights):
     qml.AngleEmbedding(inputs, wires=range(n_qubits + 1))
     
-    for w in weights:
-        custom_layer(w, n_qubits)
+    # Προσοχή: το weights τώρα θα είναι ένας 1D Tensor με τις 32 παραμέτρους
+    # Το reshapping/indexing αναλαμβάνεται εσωτερικά.
+    custom_layer(weights, n_qubits)
         
     outputs = [qml.expval(qml.PauliZ(wires=i)) for i in range(n_qubits)]
     
     return outputs
 
-def build_hybrid_model(n_inputs, n_classes=2, learning_rate=0.01):
-    n_layers = 1
-    total_weights = 32
-    weight_shapes = {"weights": (n_layers, total_weights + 1)}
+# ==========================================
+# ΚΛΑΣΙΚΑ ΥΠΟΣΥΣΤΗΜΑΤΑ (Αποσυνδεδεμένα)
+# ==========================================
 
-    qlayer = qml.qnn.KerasLayer(qnode, weight_shapes, output_dim=n_qubits)
-
-    model = Sequential([
-        Dense(4, activation=tf.nn.relu, input_shape=(n_inputs,)),
-        qlayer,
-        Dense(n_classes, activation=tf.nn.softmax)
+def build_feature_extractor(n_inputs):
+    """
+    Αναλαμβάνει να συμπιέσει το διάνυσμα εισόδου (π.χ. 784 pixels)
+    στον απαραίτητο αριθμό χαρακτηριστικών (4) για το AngleEmbedding.
+    """
+    model = tf.keras.Sequential([
+        tf.keras.layers.Dense(4, activation=tf.nn.relu, input_shape=(n_inputs,))
     ])
-
-    model.compile(
-        optimizer=Adam(learning_rate=learning_rate),
-        loss='sparse_categorical_crossentropy',
-        metrics=['accuracy']
-    )
-
     return model
 
+def build_classifier(n_classes):
+    """
+    Αναλαμβάνει να διαβάσει τις εξόδους (expectation values) από το QNode
+    και να τις ταξινομήσει στις επιθυμητές κλάσεις (π.χ. 62 για FEMNIST).
+    """
+    model = tf.keras.Sequential([
+        tf.keras.layers.Dense(n_classes, activation=tf.nn.softmax)
+    ])
+    return model
