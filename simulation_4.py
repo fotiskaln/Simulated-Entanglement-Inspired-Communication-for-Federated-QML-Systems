@@ -43,8 +43,8 @@ import pennylane as qml
 from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
 from flwr_datasets import FederatedDataset
 
-# Κάνουμε import το μοντέλο από το lightning implementation
-from src.quantum_models.qnn_lightningpennylane import build_hybrid_model
+# ΠΡΟΣΟΧΗ: Φορτώνουμε το classic pennylane script με το parameter-shift
+from src.quantum_models.qnn_pennylane import build_hybrid_model
 from src.federated.new_shared_seed import generate_sparse_mask
 
 # ==========================================
@@ -107,71 +107,61 @@ class FlowerClient(fl.client.NumPyClient):
         return self.model.get_weights()
 
     def fit(self, parameters, config):
-        try:
-            self.model.set_weights(parameters)
-            
-            server_round = config.get("server_round", 1)
-            activation_rate = config.get("activation_rate", 1.0) 
-            
-            mask, selected_indices = generate_sparse_mask(
-                seed=server_round, 
-                total_params=TOTAL_PARAMS, 
-                activation_rate=activation_rate
-            )
-            
-            optimizer = tf.keras.optimizers.Adam(learning_rate=0.01)
-            loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
-            
-            batch_size = 2 # Μπορείτε να το αυξήσετε αν η RAM είναι ΟΚ
-            dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train)).batch(batch_size)
-            
-            with qml.Tracker() as tracker:
-                for x_batch, y_batch in dataset:
-                    with tf.GradientTape() as tape:
-                        logits = self.model(x_batch, training=True)
-                        loss_value = loss_fn(y_batch, logits)
+        self.model.set_weights(parameters)
+        
+        server_round = config.get("server_round", 1)
+        activation_rate = 0.2 
+        
+        # Generate Synchronized Mask based on entanglement-inspired logic
+        mask, selected_indices = generate_sparse_mask(
+            seed=server_round, 
+            total_params=TOTAL_PARAMS, 
+            activation_rate=activation_rate
+        )
+        
+        optimizer = tf.keras.optimizers.Adam(learning_rate=0.01)
+        loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
+        
+        batch_size = 32
+        dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train)).batch(batch_size)
+        
+        # Custom Training Loop applying the sparse mask
+        with qml.Tracker() as tracker:
+            for x_batch, y_batch in dataset:
+                with tf.GradientTape() as tape:
+                    logits = self.model(x_batch, training=True)
+                    loss_value = loss_fn(y_batch, logits)
+                
+                # Υπολογισμός των gradients από το TensorFlow/PennyLane
+                grads = tape.gradient(loss_value, self.model.trainable_weights)
+                
+                sparse_grads = []
+                current_idx = 0
+                
+                # Εφαρμογή της μάσκας: Μηδενισμός των ανενεργών gradients
+                for grad, weight in zip(grads, self.model.trainable_weights):
+                    flat_size = np.prod(weight.shape)
+                    layer_mask_1d = mask[current_idx : current_idx + flat_size]
+                    layer_mask = tf.reshape(tf.constant(layer_mask_1d, dtype=grad.dtype), weight.shape)
                     
-                    grads = tape.gradient(loss_value, self.model.trainable_weights)
+                    sparse_grads.append(grad * layer_mask)
+                    current_idx += flat_size
                     
-                    sparse_grads = []
-                    current_idx = 0
-                    
-                    for grad, weight in zip(grads, self.model.trainable_weights):
-                        flat_size = np.prod(weight.shape)
-                        
-                        if grad is None:
-                            sparse_grads.append(None)
-                            current_idx += flat_size
-                            continue
-                            
-                        layer_mask_1d = mask[current_idx : current_idx + flat_size]
-                        layer_mask = tf.reshape(tf.constant(layer_mask_1d, dtype=grad.dtype), weight.shape)
-                        
-                        sparse_grads.append(grad * layer_mask)
-                        current_idx += flat_size
-                        
-                    optimizer.apply_gradients(zip(sparse_grads, self.model.trainable_weights))
-                    
-            executions = tracker.totals.get('executions', 0)
-            
-            trained_weights = self.model.get_weights()
-            flat_trained_weights = np.concatenate([w.flatten() for w in trained_weights])
-            compressed_payload = np.copy(flat_trained_weights[selected_indices])
-            
-            payload_bytes = len(compressed_payload) * 8
-            payload_kb = payload_bytes / 1024
-            print(f"[Client {self.cid} - Fit] Uplink Cost: {len(compressed_payload)} params | {payload_kb:.2f} KB")
+                # Εφαρμόζουμε μόνο τα επιλεγμένα gradients
+                optimizer.apply_gradients(zip(sparse_grads, self.model.trainable_weights))
+                
+        executions = tracker.totals.get('executions', 0)
+        
+        # Εξαγωγή μόνο των ενεργών παραμέτρων για να σταλούν στον server
+        trained_weights = self.model.get_weights()
+        flat_trained_weights = np.concatenate([w.flatten() for w in trained_weights])
+        compressed_payload = np.copy(flat_trained_weights[selected_indices])
+        
+        payload_bytes = len(compressed_payload) * 8
+        payload_kb = payload_bytes / 1024
+        print(f"[Client {self.cid} - Fit] Uplink Cost: {len(compressed_payload)} params | {payload_bytes} Bytes ({payload_kb:.2f} KB)")
 
-            return [compressed_payload], len(self.x_train), {"executions": float(executions)}
-            
-        except Exception as e:
-            import traceback
-            print(f"\n!!! CLIENT {self.cid} CRASHED !!!")
-            print(traceback.format_exc())
-            
-            # Επιστρέφουμε num_examples = 0 για να φιλτραριστεί από τον Server
-            dummy_payload = np.zeros(len(selected_indices), dtype=np.float64)
-            return [dummy_payload], 0, {}
+        return [compressed_payload], len(self.x_train), {"executions": float(executions)}
 
     def evaluate(self, parameters, config):
         self.model.set_weights(parameters)
@@ -223,10 +213,13 @@ def client_fn(context: Context) -> fl.client.Client:
         X_train, y_train = X_client[:split_idx], y_client[:split_idx]
         X_test, y_test = X_client[split_idx:], y_client[split_idx:]
         
-        # Debugging Limits
-        DEBUG_LIMIT = 32  
+        # ---------------------------------------------------------
+        # ΠΡΟΣΘΗΚΗ ΓΙΑ DEBUGGING & HARDWARE LIMITATIONS
+        # ---------------------------------------------------------
+        DEBUG_LIMIT = 32  # Βάλε 32 (δηλαδή ακριβώς 1 batch) ή 64 εικόνες
         X_train, y_train = X_train[:DEBUG_LIMIT], y_train[:DEBUG_LIMIT]
         X_test, y_test = X_test[:DEBUG_LIMIT], y_test[:DEBUG_LIMIT]
+        # ---------------------------------------------------------
 
         CLIENT_DATA_CACHE[client_id] = (X_train, y_train, X_test, y_test)
     else:
@@ -272,30 +265,16 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
         if not results:
             return None, {}
 
-        # Αποφυγή ZeroDivisionError αν όλα τα clients κρασάρουν
-        total_examples = sum([fit_res.num_examples for _, fit_res in results])
-        if total_examples == 0:
-            print(f"\n[Server] Προειδοποίηση: Όλοι οι επιλεγμένοι clients απέτυχαν στον γύρο {server_round}. Ακύρωση aggregation.")
-            unflattened_weights = []
-            current_index = 0
-            for shape in self.model_shapes:
-                size = int(np.prod(shape))
-                layer_weights = self.global_weights[current_index : current_index + size].reshape(shape)
-                unflattened_weights.append(layer_weights)
-                current_index += size
-            return fl.common.ndarrays_to_parameters(unflattened_weights), {}
-
         mask, selected_indices = generate_sparse_mask(
             seed=server_round, 
             total_params=self.total_params, 
             activation_rate=self.activation_rate
         )
+
+        total_examples = sum([fit_res.num_examples for _, fit_res in results])
         
         aggregated_sparse_payload = np.zeros(len(selected_indices), dtype=np.float64)
         for _, fit_res in results:
-            if fit_res.num_examples == 0:
-                continue
-                
             compressed_payload = fl.common.parameters_to_ndarrays(fit_res.parameters)[0]
             weight = fit_res.num_examples / total_examples
             aggregated_sparse_payload += compressed_payload * weight
