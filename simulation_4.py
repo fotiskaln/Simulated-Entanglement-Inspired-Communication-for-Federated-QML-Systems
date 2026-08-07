@@ -43,8 +43,8 @@ import pennylane as qml
 from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
 from flwr_datasets import FederatedDataset
 
-# ΠΡΟΣΟΧΗ: Φορτώνουμε το classic pennylane script με το parameter-shift
-from src.quantum_models.qnn_pennylane import build_hybrid_model
+# Κάνουμε import το μοντέλο από το lightning implementation
+from src.quantum_models.qnn_lightningpennylane import build_hybrid_model
 from src.federated.new_shared_seed import generate_sparse_mask
 
 # ==========================================
@@ -122,8 +122,7 @@ class FlowerClient(fl.client.NumPyClient):
             optimizer = tf.keras.optimizers.Adam(learning_rate=0.01)
             loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
             
-            # ΔΡΑΣΤΙΚΗ ΜΕΙΩΣΗ ΓΙΑ ΤΟ HARDWARE
-            batch_size = 2 # Μικραίνουμε το batch size για να μην κρασάρει η RAM
+            batch_size = 2 # Μπορείτε να το αυξήσετε αν η RAM είναι ΟΚ
             dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train)).batch(batch_size)
             
             with qml.Tracker() as tracker:
@@ -140,7 +139,6 @@ class FlowerClient(fl.client.NumPyClient):
                     for grad, weight in zip(grads, self.model.trainable_weights):
                         flat_size = np.prod(weight.shape)
                         
-                        # SAFETY NET: Αν το gradient είναι None (σπάνιο αλλά πιθανό)
                         if grad is None:
                             sparse_grads.append(None)
                             current_idx += flat_size
@@ -167,12 +165,11 @@ class FlowerClient(fl.client.NumPyClient):
             return [compressed_payload], len(self.x_train), {"executions": float(executions)}
             
         except Exception as e:
-            # ΑΥΤΟ ΘΑ ΤΥΠΩΣΕΙ ΤΟ ΠΡΑΓΜΑΤΙΚΟ ΠΡΟΒΛΗΜΑ
             import traceback
             print(f"\n!!! CLIENT {self.cid} CRASHED !!!")
             print(traceback.format_exc())
             
-            # Επιστρέφουμε dummy data για να μην σκάσει όλος ο Server
+            # Επιστρέφουμε num_examples = 0 για να φιλτραριστεί από τον Server
             dummy_payload = np.zeros(len(selected_indices), dtype=np.float64)
             return [dummy_payload], 0, {}
 
@@ -226,13 +223,10 @@ def client_fn(context: Context) -> fl.client.Client:
         X_train, y_train = X_client[:split_idx], y_client[:split_idx]
         X_test, y_test = X_client[split_idx:], y_client[split_idx:]
         
-        # ---------------------------------------------------------
-        # ΠΡΟΣΘΗΚΗ ΓΙΑ DEBUGGING & HARDWARE LIMITATIONS
-        # ---------------------------------------------------------
-        DEBUG_LIMIT = 32  # Βάλε 32 (δηλαδή ακριβώς 1 batch) ή 64 εικόνες
+        # Debugging Limits
+        DEBUG_LIMIT = 32  
         X_train, y_train = X_train[:DEBUG_LIMIT], y_train[:DEBUG_LIMIT]
         X_test, y_test = X_test[:DEBUG_LIMIT], y_test[:DEBUG_LIMIT]
-        # ---------------------------------------------------------
 
         CLIENT_DATA_CACHE[client_id] = (X_train, y_train, X_test, y_test)
     else:
@@ -278,16 +272,30 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
         if not results:
             return None, {}
 
+        # Αποφυγή ZeroDivisionError αν όλα τα clients κρασάρουν
+        total_examples = sum([fit_res.num_examples for _, fit_res in results])
+        if total_examples == 0:
+            print(f"\n[Server] Προειδοποίηση: Όλοι οι επιλεγμένοι clients απέτυχαν στον γύρο {server_round}. Ακύρωση aggregation.")
+            unflattened_weights = []
+            current_index = 0
+            for shape in self.model_shapes:
+                size = int(np.prod(shape))
+                layer_weights = self.global_weights[current_index : current_index + size].reshape(shape)
+                unflattened_weights.append(layer_weights)
+                current_index += size
+            return fl.common.ndarrays_to_parameters(unflattened_weights), {}
+
         mask, selected_indices = generate_sparse_mask(
             seed=server_round, 
             total_params=self.total_params, 
             activation_rate=self.activation_rate
         )
-
-        total_examples = sum([fit_res.num_examples for _, fit_res in results])
         
         aggregated_sparse_payload = np.zeros(len(selected_indices), dtype=np.float64)
         for _, fit_res in results:
+            if fit_res.num_examples == 0:
+                continue
+                
             compressed_payload = fl.common.parameters_to_ndarrays(fit_res.parameters)[0]
             weight = fit_res.num_examples / total_examples
             aggregated_sparse_payload += compressed_payload * weight
