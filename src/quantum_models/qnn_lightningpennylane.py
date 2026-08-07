@@ -12,9 +12,6 @@ tf.keras.backend.set_floatx('float64')
 # Define global quantum configuration
 n_qubits = 3
 
-# 1. USING LIGHTNING QUBIT BACKEND (C++ optimized)
-dev = qml.device("lightning.qubit", wires=n_qubits + 1)
-
 def custom_layer(weights, n_qubits):
     index = 0  
 
@@ -79,25 +76,21 @@ def custom_layer(weights, n_qubits):
 
     return index
 
-# 2. ADJOINT DIFFERENTIATION ENABLED
-# This calculates the exact analytical gradient in a single backward pass,
-# saving 64 redundant quantum circuit executions per batch.
-@qml.qnode(dev, diff_method="adjoint")
-def qnode(inputs, weights):
-    qml.AngleEmbedding(inputs, wires=range(n_qubits + 1))
-    
-    for w in weights:
-        custom_layer(w, n_qubits)
-        
-    outputs = [qml.expval(qml.PauliZ(wires=i)) for i in range(n_qubits)]
-    
-    return outputs
+def build_hybrid_model(n_inputs, n_classes=62, learning_rate=0.01):
+    # Instantiate device locally per call to ensure safe process-isolated C++ state execution
+    dev = qml.device("lightning.qubit", wires=n_qubits + 1)
 
-def build_hybrid_model(n_inputs, n_classes=2, learning_rate=0.01):
+    @qml.qnode(dev, diff_method="adjoint")
+    def qnode(inputs, weights):
+        qml.AngleEmbedding(inputs, wires=range(n_qubits + 1))
+        
+        for w in weights:
+            custom_layer(w, n_qubits)
+            
+        return [qml.expval(qml.PauliZ(wires=i)) for i in range(n_qubits)]
+
     n_layers = 1
     total_weights = 32
-    
-    # 3. FIXED WEIGHT SHAPE: Exactly 32 weights to match the custom_layer consumption
     weight_shapes = {"weights": (n_layers, total_weights)}
 
     qlayer = qml.qnn.KerasLayer(qnode, weight_shapes, output_dim=n_qubits)
