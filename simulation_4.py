@@ -6,7 +6,7 @@ import logging
 import warnings
 
 # --- FORCE STRICT CPU-ONLY MODE ---
-os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+#os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 # ----------------------------------
 
 # --- PROTOBUF COMPATIBILITY PATCH ---
@@ -27,7 +27,7 @@ import multiprocessing
 tf.config.threading.set_inter_op_parallelism_threads(1)
 tf.config.threading.set_intra_op_parallelism_threads(1)
 
-os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3' 
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2' 
 warnings.filterwarnings("ignore", message=".*complex128.*")
 
 class ComplexWarningFilter(logging.Filter):
@@ -387,6 +387,6 @@ if __name__ == "__main__":
         num_clients=NUM_CLIENTS,
         config=fl.server.ServerConfig(num_rounds=5),
         strategy=strategy,
-        client_resources={"num_cpus": max_cores, "num_gpus": 0.0},
+        client_resources={"num_cpus": max_cores, "num_gpus": 1.0},
         ray_init_args={"num_cpus": max_cores}
     )
