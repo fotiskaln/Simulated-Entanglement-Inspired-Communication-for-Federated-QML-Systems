@@ -387,6 +387,6 @@ if __name__ == "__main__":
         num_clients=NUM_CLIENTS,
         config=fl.server.ServerConfig(num_rounds=5),
         strategy=strategy,
-        client_resources={"num_cpus": 1.0, "num_gpus": 0.0},
+        client_resources={"num_cpus": max_cores, "num_gpus": 0.0},
         ray_init_args={"num_cpus": max_cores}
     )
