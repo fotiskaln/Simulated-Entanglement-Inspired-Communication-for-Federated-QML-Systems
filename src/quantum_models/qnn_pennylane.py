@@ -76,7 +76,7 @@ def custom_layer(weights, n_qubits):
 
     return index
 
-@qml.qnode(dev)
+@qml.qnode(dev, diff_method="parameter-shift")
 def qnode(inputs, weights):
     qml.AngleEmbedding(inputs, wires=range(n_qubits + 1))
     
