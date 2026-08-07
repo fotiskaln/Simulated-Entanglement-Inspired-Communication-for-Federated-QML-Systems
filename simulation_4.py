@@ -107,61 +107,74 @@ class FlowerClient(fl.client.NumPyClient):
         return self.model.get_weights()
 
     def fit(self, parameters, config):
-        self.model.set_weights(parameters)
-        
-        server_round = config.get("server_round", 1)
-        activation_rate = 0.2 
-        
-        # Generate Synchronized Mask based on entanglement-inspired logic
-        mask, selected_indices = generate_sparse_mask(
-            seed=server_round, 
-            total_params=TOTAL_PARAMS, 
-            activation_rate=activation_rate
-        )
-        
-        optimizer = tf.keras.optimizers.Adam(learning_rate=0.01)
-        loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
-        
-        batch_size = 32
-        dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train)).batch(batch_size)
-        
-        # Custom Training Loop applying the sparse mask
-        with qml.Tracker() as tracker:
-            for x_batch, y_batch in dataset:
-                with tf.GradientTape() as tape:
-                    logits = self.model(x_batch, training=True)
-                    loss_value = loss_fn(y_batch, logits)
-                
-                # Υπολογισμός των gradients από το TensorFlow/PennyLane
-                grads = tape.gradient(loss_value, self.model.trainable_weights)
-                
-                sparse_grads = []
-                current_idx = 0
-                
-                # Εφαρμογή της μάσκας: Μηδενισμός των ανενεργών gradients
-                for grad, weight in zip(grads, self.model.trainable_weights):
-                    flat_size = np.prod(weight.shape)
-                    layer_mask_1d = mask[current_idx : current_idx + flat_size]
-                    layer_mask = tf.reshape(tf.constant(layer_mask_1d, dtype=grad.dtype), weight.shape)
+        try:
+            self.model.set_weights(parameters)
+            
+            server_round = config.get("server_round", 1)
+            activation_rate = config.get("activation_rate", 1.0) 
+            
+            mask, selected_indices = generate_sparse_mask(
+                seed=server_round, 
+                total_params=TOTAL_PARAMS, 
+                activation_rate=activation_rate
+            )
+            
+            optimizer = tf.keras.optimizers.Adam(learning_rate=0.01)
+            loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
+            
+            # ΔΡΑΣΤΙΚΗ ΜΕΙΩΣΗ ΓΙΑ ΤΟ HARDWARE
+            batch_size = 2 # Μικραίνουμε το batch size για να μην κρασάρει η RAM
+            dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train)).batch(batch_size)
+            
+            with qml.Tracker() as tracker:
+                for x_batch, y_batch in dataset:
+                    with tf.GradientTape() as tape:
+                        logits = self.model(x_batch, training=True)
+                        loss_value = loss_fn(y_batch, logits)
                     
-                    sparse_grads.append(grad * layer_mask)
-                    current_idx += flat_size
+                    grads = tape.gradient(loss_value, self.model.trainable_weights)
                     
-                # Εφαρμόζουμε μόνο τα επιλεγμένα gradients
-                optimizer.apply_gradients(zip(sparse_grads, self.model.trainable_weights))
-                
-        executions = tracker.totals.get('executions', 0)
-        
-        # Εξαγωγή μόνο των ενεργών παραμέτρων για να σταλούν στον server
-        trained_weights = self.model.get_weights()
-        flat_trained_weights = np.concatenate([w.flatten() for w in trained_weights])
-        compressed_payload = np.copy(flat_trained_weights[selected_indices])
-        
-        payload_bytes = len(compressed_payload) * 8
-        payload_kb = payload_bytes / 1024
-        print(f"[Client {self.cid} - Fit] Uplink Cost: {len(compressed_payload)} params | {payload_bytes} Bytes ({payload_kb:.2f} KB)")
+                    sparse_grads = []
+                    current_idx = 0
+                    
+                    for grad, weight in zip(grads, self.model.trainable_weights):
+                        flat_size = np.prod(weight.shape)
+                        
+                        # SAFETY NET: Αν το gradient είναι None (σπάνιο αλλά πιθανό)
+                        if grad is None:
+                            sparse_grads.append(None)
+                            current_idx += flat_size
+                            continue
+                            
+                        layer_mask_1d = mask[current_idx : current_idx + flat_size]
+                        layer_mask = tf.reshape(tf.constant(layer_mask_1d, dtype=grad.dtype), weight.shape)
+                        
+                        sparse_grads.append(grad * layer_mask)
+                        current_idx += flat_size
+                        
+                    optimizer.apply_gradients(zip(sparse_grads, self.model.trainable_weights))
+                    
+            executions = tracker.totals.get('executions', 0)
+            
+            trained_weights = self.model.get_weights()
+            flat_trained_weights = np.concatenate([w.flatten() for w in trained_weights])
+            compressed_payload = np.copy(flat_trained_weights[selected_indices])
+            
+            payload_bytes = len(compressed_payload) * 8
+            payload_kb = payload_bytes / 1024
+            print(f"[Client {self.cid} - Fit] Uplink Cost: {len(compressed_payload)} params | {payload_kb:.2f} KB")
 
-        return [compressed_payload], len(self.x_train), {"executions": float(executions)}
+            return [compressed_payload], len(self.x_train), {"executions": float(executions)}
+            
+        except Exception as e:
+            # ΑΥΤΟ ΘΑ ΤΥΠΩΣΕΙ ΤΟ ΠΡΑΓΜΑΤΙΚΟ ΠΡΟΒΛΗΜΑ
+            import traceback
+            print(f"\n!!! CLIENT {self.cid} CRASHED !!!")
+            print(traceback.format_exc())
+            
+            # Επιστρέφουμε dummy data για να μην σκάσει όλος ο Server
+            dummy_payload = np.zeros(len(selected_indices), dtype=np.float64)
+            return [dummy_payload], 0, {}
 
     def evaluate(self, parameters, config):
         self.model.set_weights(parameters)
