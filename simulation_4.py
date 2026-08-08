@@ -394,7 +394,8 @@ if __name__ == "__main__":
         strategy=strategy,
         client_resources={"num_cpus": 1.0, "num_gpus": 0.0},
         ray_init_args={
-            "num_cpus": max_cores, 
+            #"num_cpus": max_cores, 
+            "num_cpus": 1, #to run on my bad hardware, I limit it to 1 CPU per client to avoid OOM issues
             "num_gpus": 0.0, 
             "_node_ip_address": "127.0.0.1"
         }
