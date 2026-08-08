@@ -2,13 +2,32 @@ import pennylane as qml
 import numpy as np
 import tensorflow as tf
 
-# Δεν χρειαζόμαστε πλέον imports από tensorflow.keras.models / layers / optimizers
-
+# Ενεργοποίηση αυστηρού float64 για απόλυτη συμβατότητα του TF με το PennyLane
 tf.keras.backend.set_floatx('float64')
 
 # Define global quantum configuration
 n_qubits = 3
-dev = qml.device("default.qubit", wires=n_qubits + 1)
+
+def create_qnode():
+    """
+    Instantiates the device and QNode only when called.
+    This is CRITICAL for Ray workers to avoid C++ memory access violations.
+    """
+    dev = qml.device("lightning.qubit", wires=n_qubits + 1)
+    
+    @qml.qnode(dev, interface="tf", diff_method="parameter-shift")
+    def _qnode(inputs, weights):
+        inputs = tf.cast(inputs, tf.float64)
+        # 4 χαρακτηριστικά εισόδου (n_qubits + 1 = 4 wires)
+        qml.AngleEmbedding(inputs, wires=range(n_qubits + 1))
+        
+        # Το κύκλωμα με τις 32 παραμέτρους
+        custom_layer(weights, n_qubits)
+        
+        # Επιστρέφουμε μετρήσεις (PauliZ) μόνο για τα 3 πρώτα qubits (κλάσεις)
+        return [qml.expval(qml.PauliZ(wires=i)) for i in range(n_qubits)]
+        
+    return _qnode
 
 def custom_layer(weights, n_qubits):
     index = 0  
@@ -74,38 +93,19 @@ def custom_layer(weights, n_qubits):
 
     return index
 
-# ΣΗΜΑΝΤΙΚΟ: Προσθήκη interface="tf" για εγγενή συνεργασία με το GradientTape
-@qml.qnode(dev, interface="tf", diff_method="parameter-shift")
-def qnode(inputs, weights):
-    qml.AngleEmbedding(inputs, wires=range(n_qubits + 1))
-    
-    # Προσοχή: το weights τώρα θα είναι ένας 1D Tensor με τις 32 παραμέτρους
-    # Το reshapping/indexing αναλαμβάνεται εσωτερικά.
-    custom_layer(weights, n_qubits)
-        
-    outputs = [qml.expval(qml.PauliZ(wires=i)) for i in range(n_qubits)]
-    
-    return outputs
-
 # ==========================================
 # ΚΛΑΣΙΚΑ ΥΠΟΣΥΣΤΗΜΑΤΑ (Αποσυνδεδεμένα)
 # ==========================================
 
 def build_feature_extractor(n_inputs):
-    """
-    Αναλαμβάνει να συμπιέσει το διάνυσμα εισόδου (π.χ. 784 pixels)
-    στον απαραίτητο αριθμό χαρακτηριστικών (4) για το AngleEmbedding.
-    """
+    """Συμπιέζει τα 784 pixels σε 4 χαρακτηριστικά για το AngleEmbedding."""
     model = tf.keras.Sequential([
         tf.keras.layers.Dense(4, activation=tf.nn.relu, input_shape=(n_inputs,))
     ])
     return model
 
 def build_classifier(n_classes):
-    """
-    Αναλαμβάνει να διαβάσει τις εξόδους (expectation values) από το QNode
-    και να τις ταξινομήσει στις επιθυμητές κλάσεις (π.χ. 62 για FEMNIST).
-    """
+    """Παίρνει τις 3 εξόδους του QNode και βγάζει προβλέψεις για 62 κλάσεις."""
     model = tf.keras.Sequential([
         tf.keras.layers.Dense(n_classes, activation=tf.nn.softmax)
     ])
