@@ -112,6 +112,9 @@ def aggregate_metrics(metrics):
 # ==========================================
 # 4. FLOWER CLIENT (Static Graph Optimized)
 # ==========================================
+# ==========================================
+# 4. FLOWER CLIENT (Static Graph & Broadcast Optimized)
+# ==========================================
 class FlowerClient(fl.client.NumPyClient):
     """
     Implements a stateless federated client optimized for hybrid quantum-classical execution and sparse communication.
@@ -136,7 +139,7 @@ class FlowerClient(fl.client.NumPyClient):
     @tf.function
     def train_step(self, x_batch, y_batch, v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b, binary_mask, optimizer):
         """
-        Executes a single, static-graph compiled forward and backward pass, applying gradient masking.
+        Executes a single, static-graph compiled forward and backward pass, applying explicit parameter tiling and gradient masking.
         """
         loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
         
@@ -144,8 +147,15 @@ class FlowerClient(fl.client.NumPyClient):
             # Executes the classical feature extraction layer.
             features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
             
-            # Executes the quantum circuit using the pre-initialized local QNode.
-            q_outputs_tuple = self.local_qnode(features, v_q_full) 
+            # Extracts the dynamic batch dimension.
+            batch_dim = tf.shape(features)[0]
+            
+            # Explicitly tiles the quantum parameters to match the feature batch dimension.
+            # Bypasses the PennyLane #4462 broadcasting limitation during parameter-shift gradient computation.
+            v_q_batched = tf.tile(tf.expand_dims(v_q_full, 0), [batch_dim, 1])
+            
+            # Executes the quantum circuit using explicitly batched features and parameters.
+            q_outputs_tuple = self.local_qnode(features, v_q_batched) 
             
             # Stacks the tuple returned by PennyLane and formats the tensor structure for the subsequent layer.
             q_outputs = tf.cast(tf.stack(q_outputs_tuple, axis=1), tf.float64)
@@ -156,7 +166,8 @@ class FlowerClient(fl.client.NumPyClient):
             y_batch = tf.reshape(y_batch, [-1])
             loss_value = loss_fn(y_batch, logits)
         
-        # Computes the full parameter gradients.
+        # Computes the full parameter gradients. 
+        # TensorFlow natively aggregates the gradients across the tiled batch dimension for v_q_full.
         trainable_vars = [v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b]
         grads = tape.gradient(loss_value, trainable_vars)
         
@@ -264,7 +275,14 @@ class FlowerClient(fl.client.NumPyClient):
             for x_batch, y_batch in dataset:
                 features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
                 
-                q_outputs_tuple = self.local_qnode(features, v_q)
+                # Extracts the dynamic batch dimension for evaluation inputs.
+                batch_dim = tf.shape(features)[0]
+                
+                # Explicitly tiles the quantum parameters to prevent broadcasting discrepancies during inference.
+                v_q_batched = tf.tile(tf.expand_dims(v_q, 0), [batch_dim, 1])
+                
+                # Executes the quantum circuit using explicitly batched inputs and parameters.
+                q_outputs_tuple = self.local_qnode(features, v_q_batched)
                 q_outputs = tf.cast(tf.stack(q_outputs_tuple, axis=1), tf.float64)
                 
                 logits = tf.matmul(q_outputs, v_cl_k) + v_cl_b
