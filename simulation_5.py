@@ -215,7 +215,7 @@ class FlowerClient(fl.client.NumPyClient):
             
             batch_size = 32
             # DRY RUN ΕΝΕΡΓΟΠΟΙΗΜΕΝΟ: .take(64). Αφαιρέστε το για κανονικό training.
-            dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train)).take(64).batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
+            dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train)).batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
             
             # Iterates through the local dataset to train the active subset of parameters.
             with qml.Tracker() as tracker:
@@ -438,7 +438,7 @@ if __name__ == "__main__":
     fl.simulation.start_simulation(
         client_fn=client_fn,
         num_clients=NUM_CLIENTS,
-        config=fl.server.ServerConfig(num_rounds=2),
+        config=fl.server.ServerConfig(num_rounds=5),
         strategy=strategy,
         # Allocates 0.5 GPU capability per client, enforcing exactly two parallel operational clients inside Ray.
         client_resources={"num_cpus": 1.0, "num_gpus": 0.5},
