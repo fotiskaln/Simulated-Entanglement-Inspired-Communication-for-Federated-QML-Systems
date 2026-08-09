@@ -137,41 +137,39 @@ class FlowerClient(fl.client.NumPyClient):
     @tf.function(autograph=False)
     def train_step(self, x_batch, y_batch, v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b, binary_mask, optimizer):
         """
-        Executes a compiled forward and backward pass. Uses a compiled C++ map_fn to safely bypass PennyLane #4462.
+        Executes a compiled forward and backward pass. Safely handles type boundaries between C++ and PennyLane.
         """
         loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
         
         with tf.GradientTape() as tape:
-            # Executes the classical feature extraction layer.
             features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
             
-            # Isolates the quantum execution per batch element via a compiled C++ while_loop (tf.map_fn).
-            # This mathematically guarantees compatibility with the parameter-shift rule without breaking the static graph.
             def _qnode_caller(feat):
                 res_tuple = self.local_qnode(feat, v_q_full)
-                return tf.cast(tf.stack(res_tuple), tf.float64)
+                # Επιστρέφουμε απευθείας το stack χωρίς cast, αφήνοντας το native dtype του PennyLane
+                return tf.stack(res_tuple) 
                 
-            q_outputs = tf.map_fn(
+            # Ορίζουμε το output signature στο tf.float32 (το "float" που βλέπει το C++ backend)
+            q_outputs_32 = tf.map_fn(
                 _qnode_caller,
                 features,
-                fn_output_signature=tf.TensorSpec(shape=(3,), dtype=tf.float64)
+                fn_output_signature=tf.TensorSpec(shape=(3,), dtype=tf.float32)
             )
+            
+            # Κάνουμε το cast σε float64 ΜΕΤΑ το map_fn για να ταιριάζει με το υπόλοιπο δίκτυο
+            q_outputs = tf.cast(q_outputs_32, tf.float64)
             q_outputs = tf.ensure_shape(q_outputs, [None, 3])
             
-            # Executes the classical classification layer and calculates categorical loss.
             logits = tf.nn.softmax(tf.matmul(q_outputs, v_cl_k) + v_cl_b)
             y_batch = tf.reshape(y_batch, [-1])
             loss_value = loss_fn(y_batch, logits)
         
-        # Computes the full parameter gradients utilizing the parameter-shift rule explicitly per element.
         trainable_vars = [v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b]
         grads = tape.gradient(loss_value, trainable_vars)
         
-        # Applies gradient masking to strictly isolate training to the selected active quantum parameters.
         masked_q_grad = grads[2] * binary_mask
         grads[2] = masked_q_grad
         
-        # Updates weights through the optimizer. Non-active quantum parameters remain mathematically unchanged.
         optimizer.apply_gradients(zip(grads, trainable_vars))
         
         return loss_value
@@ -186,13 +184,15 @@ class FlowerClient(fl.client.NumPyClient):
         
         def _qnode_caller(feat):
             res_tuple = self.local_qnode(feat, v_q_full)
-            return tf.cast(tf.stack(res_tuple), tf.float64)
+            return tf.stack(res_tuple)
             
-        q_outputs = tf.map_fn(
+        q_outputs_32 = tf.map_fn(
             _qnode_caller,
             features,
-            fn_output_signature=tf.TensorSpec(shape=(3,), dtype=tf.float64)
+            fn_output_signature=tf.TensorSpec(shape=(3,), dtype=tf.float32)
         )
+        
+        q_outputs = tf.cast(q_outputs_32, tf.float64)
         q_outputs = tf.ensure_shape(q_outputs, [None, 3])
         
         logits = tf.matmul(q_outputs, v_cl_k) + v_cl_b
