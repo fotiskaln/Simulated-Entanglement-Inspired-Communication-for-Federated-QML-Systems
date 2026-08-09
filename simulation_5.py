@@ -79,12 +79,13 @@ temp_cl.build((None, 3))
 dummy_weights = [
     temp_fe.layers[0].kernel.numpy().astype(np.float64),          
     temp_fe.layers[0].bias.numpy().astype(np.float64),            
-    np.random.uniform(0, 2 * np.pi, QUANTUM_PARAMS).astype(np.float64),         
+    np.random.uniform(0, 2 * np.pi, QUANTUM_PARAMS).astype(np.float64),        
     temp_cl.layers[0].kernel.numpy().astype(np.float64),          
-    temp_cl.layers[0].bias.numpy().astype(np.float64)             
+    temp_cl.layers[0].bias.numpy().astype(np.float64)            
 ] 
 
 print(f"[*] Server initialized with Decoupled Hybrid Model. Quantum Params: {QUANTUM_PARAMS}")
+
 
 # ==========================================
 # 3. METRICS AGGREGATION FUNCTION (SERVER)
@@ -149,14 +150,12 @@ class FlowerClient(fl.client.NumPyClient):
             features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
             
             # 2. Διαχωρισμός Ενεργών και Μη-Ενεργών Κβαντικών Παραμέτρων (Forward-Pass Masking)
-            # Οι παράμετροι που "περνούν" τη μάσκα διατηρούν το computational tracking του GradientTape
             active_params = v_q_full * binary_mask
             
-            # Το tf.stop_gradient λειτουργεί ως "φράγμα". Το δίκτυο "βλέπει" την τιμή, 
-            # αλλά το GradientTape αγνοεί αυτές τις μεταβλητές στο backward pass.
+            # Το tf.stop_gradient λειτουργεί ως "φράγμα". 
             frozen_params = tf.stop_gradient(v_q_full * (1.0 - binary_mask))
             
-            # 3. Ανασύνθεση του tensor για να διατηρηθεί η σταθερότητα του γραφήματος (Shape: [32])
+            # 3. Ανασύνθεση του tensor (Shape: [32])
             v_q_effective = active_params + frozen_params
             
             # 4. Κβαντικό Επίπεδο: Περνάμε το masked tensor αντί για το αρχικό
@@ -176,8 +175,6 @@ class FlowerClient(fl.client.NumPyClient):
         grads = tape.gradient(loss_value, trainable_vars)
         
         # 7. Εφαρμογή Κλίσεων
-        # Οι κλίσεις στον πίνακα grads[2] (για το v_q_full) που αντιστοιχούν 
-        # στα frozen_params είναι πλέον εγγυημένα και φυσικά 0.0. Δεν χρειάζεται post-masking.
         optimizer.apply_gradients(zip(grads, trainable_vars))
         
         return loss_value
@@ -211,10 +208,10 @@ class FlowerClient(fl.client.NumPyClient):
             mask_array[selected_indices] = 1.0
             binary_mask = tf.constant(mask_array, dtype=tf.float64)
 
-           optimizer = tf.keras.optimizers.SGD(learning_rate=0.05)
+            optimizer = tf.keras.optimizers.SGD(learning_rate=0.05)
             
             batch_size = 32
-            # Enforces drop_remainder=True to guarantee static graph stability and prevent batch mismatch errors.
+            # DRY RUN ΕΝΕΡΓΟΠΟΙΗΜΕΝΟ: .take(64). Αφαιρέστε το για κανονικό training.
             dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train)).take(64).batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
             
             # Iterates through the local dataset to train the active subset of parameters.
@@ -270,7 +267,6 @@ class FlowerClient(fl.client.NumPyClient):
             
             loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
             batch_size = 64
-            # Enforces drop_remainder=True to maintain consistency with the PennyLane compiled tape dimensions.
             dataset = tf.data.Dataset.from_tensor_slices((self.x_test, self.y_test)).batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
             
             total_loss = 0.0

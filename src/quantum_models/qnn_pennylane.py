@@ -7,9 +7,13 @@ tf.keras.backend.set_floatx('float64')
 # Define global quantum configuration
 n_qubits = 3
 
-def create_qnode():
-    """Instantiates the device and QNode only when called by a Ray worker."""
-    dev = qml.device("lightning.qubit", wires=n_qubits + 1)
+def create_qnode():# Ανιχνεύει αν υπάρχει GPU και χρησιμοποιεί τον επιταχυντή της NVIDIA (cuQuantum)
+    try:
+      dev = qml.device("lightning.gpu", wires=n_qubits + 1)
+      print("[*] PennyLane Quantum Device: lightning.gpu (T4 Accelerated)")
+    except ImportError:
+      dev = qml.device("default.qubit", wires=n_qubits + 1)
+      print("[!] PennyLane Quantum Device: default.qubit (Fallback)")
     
     @qml.qnode(dev, interface="tf", diff_method="parameter-shift")
     def _qnode(inputs, weights):
