@@ -109,8 +109,9 @@ def aggregate_metrics(metrics):
         
     return agg_metrics
 
+
 # ==========================================
-# 4. FLOWER CLIENT (Static Graph Unrolling Optimized)
+# 4. FLOWER CLIENT 
 # ==========================================
 class FlowerClient(fl.client.NumPyClient):
     """
@@ -133,69 +134,53 @@ class FlowerClient(fl.client.NumPyClient):
         """
         return self.current_weights
 
+    # Disables AutoGraph to prevent TensorFlow from mangling PennyLane's internal Python abstractions.
     @tf.function(autograph=False)
     def train_step(self, x_batch, y_batch, v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b, binary_mask, optimizer):
         """
-        Executes a compiled forward and backward pass.
-        Implements Static Graph Unrolling to bypass PennyLane map_fn type corruption and issue #4462.
+        Εκτελεί ένα compiled forward/backward pass. 
+        Χρησιμοποιεί tf.stop_gradient για την προσομοίωση παραμετρικής αραιότητας (sparsity) 
+        σταματώντας τη ροή της παραγώγου πριν την είσοδο στον QNode.
         """
         loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
         
         with tf.GradientTape() as tape:
+            # 1. Κλασικό Feature Extraction (Εξαγωγή Χαρακτηριστικών)
             features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
             
-            # Unrolls the computational graph statically.
-            # Eliminates C++ control flow nodes (map/while) and ensures stable float64 backward propagation.
-            q_outputs_list = []
-            for i in range(32):  # Hardcoded batch size corresponds exactly to the dataset initialization.
-                feat_slice = features[i:i+1]
-                res_tuple = self.local_qnode(feat_slice, v_q_full)
-                out_tensor = tf.cast(tf.stack(res_tuple, axis=1), tf.float64)
-                q_outputs_list.append(out_tensor)
-                
-            # Concatenates the unrolled outputs into a single cohesive tensor.
-            q_outputs = tf.concat(q_outputs_list, axis=0)
-            q_outputs = tf.ensure_shape(q_outputs, [32, 3])
+            # 2. Διαχωρισμός Ενεργών και Μη-Ενεργών Κβαντικών Παραμέτρων (Forward-Pass Masking)
+            # Οι παράμετροι που "περνούν" τη μάσκα διατηρούν το computational tracking του GradientTape
+            active_params = v_q_full * binary_mask
             
+            # Το tf.stop_gradient λειτουργεί ως "φράγμα". Το δίκτυο "βλέπει" την τιμή, 
+            # αλλά το GradientTape αγνοεί αυτές τις μεταβλητές στο backward pass.
+            frozen_params = tf.stop_gradient(v_q_full * (1.0 - binary_mask))
+            
+            # 3. Ανασύνθεση του tensor για να διατηρηθεί η σταθερότητα του γραφήματος (Shape: [32])
+            v_q_effective = active_params + frozen_params
+            
+            # 4. Κβαντικό Επίπεδο: Περνάμε το masked tensor αντί για το αρχικό
+            q_outputs_tuple = self.local_qnode(features, v_q_effective) 
+            
+            # Μορφοποίηση εξόδου κβαντικού κυκλώματος
+            q_outputs = tf.cast(tf.stack(q_outputs_tuple, axis=1), tf.float64)
+            q_outputs = tf.ensure_shape(q_outputs, [None, 3])
+            
+            # 5. Κλασική Ταξινόμηση (Classification) και υπολογισμός Loss
             logits = tf.nn.softmax(tf.matmul(q_outputs, v_cl_k) + v_cl_b)
             y_batch = tf.reshape(y_batch, [-1])
             loss_value = loss_fn(y_batch, logits)
-            
+        
+        # 6. Υπολογισμός Κλίσεων (Gradients)
         trainable_vars = [v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b]
         grads = tape.gradient(loss_value, trainable_vars)
         
-        masked_q_grad = grads[2] * binary_mask
-        grads[2] = masked_q_grad
-        
+        # 7. Εφαρμογή Κλίσεων
+        # Οι κλίσεις στον πίνακα grads[2] (για το v_q_full) που αντιστοιχούν 
+        # στα frozen_params είναι πλέον εγγυημένα και φυσικά 0.0. Δεν χρειάζεται post-masking.
         optimizer.apply_gradients(zip(grads, trainable_vars))
         
         return loss_value
-
-    @tf.function(autograph=False)
-    def eval_step(self, x_batch, y_batch, v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b):
-        """
-        Executes a compiled, static-graph forward pass for evaluating the unrolled network topology.
-        """
-        loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
-        features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
-        
-        q_outputs_list = []
-        for i in range(64):  # Hardcoded evaluation batch size.
-            feat_slice = features[i:i+1]
-            res_tuple = self.local_qnode(feat_slice, v_q_full)
-            out_tensor = tf.cast(tf.stack(res_tuple, axis=1), tf.float64)
-            q_outputs_list.append(out_tensor)
-            
-        q_outputs = tf.concat(q_outputs_list, axis=0)
-        q_outputs = tf.ensure_shape(q_outputs, [64, 3])
-        
-        logits = tf.matmul(q_outputs, v_cl_k) + v_cl_b
-        probs = tf.nn.softmax(logits)
-        
-        y_batch = tf.reshape(y_batch, [-1])
-        loss_value = loss_fn(y_batch, probs)
-        
-        return probs, loss_value
 
     def fit(self, parameters, config):
         """
@@ -207,31 +192,37 @@ class FlowerClient(fl.client.NumPyClient):
             
             w_fe_k, w_fe_b, w_q, w_cl_k, w_cl_b = parameters
             
+            # Generates the synchronized sparse mask based on the current federated round.
             mask, selected_indices = generate_sparse_mask(
                 seed=server_round, 
                 total_params=QUANTUM_PARAMS, 
                 activation_rate=activation_rate
             )
             
+            # Constructs TensorFlow variables representing the hybrid neural network architecture.
             v_fe_k = tf.Variable(w_fe_k, dtype=tf.float64)
             v_fe_b = tf.Variable(w_fe_b, dtype=tf.float64)
             v_cl_k = tf.Variable(w_cl_k, dtype=tf.float64)
             v_cl_b = tf.Variable(w_cl_b, dtype=tf.float64)
             v_q_full = tf.Variable(w_q, dtype=tf.float64)
             
+            # Constructs the binary boolean mask required for gradient manipulation.
             mask_array = np.zeros(QUANTUM_PARAMS, dtype=np.float64)
             mask_array[selected_indices] = 1.0
             binary_mask = tf.constant(mask_array, dtype=tf.float64)
 
-            optimizer = tf.keras.optimizers.Adam(learning_rate=0.01)
+           optimizer = tf.keras.optimizers.SGD(learning_rate=0.05)
             
             batch_size = 32
-            dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train)).batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
+            # Enforces drop_remainder=True to guarantee static graph stability and prevent batch mismatch errors.
+            dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train)).take(64).batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
             
+            # Iterates through the local dataset to train the active subset of parameters.
             with qml.Tracker() as tracker:
                 for x_batch, y_batch in dataset:
                     self.train_step(x_batch, y_batch, v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b, binary_mask, optimizer)
             
+            # Extracts the selectively updated quantum weights to construct the uplink payload.
             updated_full_q = v_q_full.numpy()
             updated_active_q = updated_full_q[selected_indices]
             
@@ -243,6 +234,7 @@ class FlowerClient(fl.client.NumPyClient):
                 v_cl_b.numpy()
             ]
             
+            # Caches the full operational model state locally.
             self.current_weights = [
                 payload_to_send[0], payload_to_send[1],
                 updated_full_q, 
@@ -264,26 +256,37 @@ class FlowerClient(fl.client.NumPyClient):
 
     def evaluate(self, parameters, config):
         """
-        Evaluates the global model parameters against the local test dataset via optimized inference steps.
+        Evaluates the global model parameters against the local test dataset.
         """
         try:
             w_fe_k, w_fe_b, w_q, w_cl_k, w_cl_b = parameters
             
+            # Utilizes constants for inference to bypass TensorFlow GradientTape overhead.
             v_fe_k = tf.constant(w_fe_k, dtype=tf.float64)
             v_fe_b = tf.constant(w_fe_b, dtype=tf.float64)
             v_q = tf.constant(w_q, dtype=tf.float64)
             v_cl_k = tf.constant(w_cl_k, dtype=tf.float64)
             v_cl_b = tf.constant(w_cl_b, dtype=tf.float64)
             
+            loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
             batch_size = 64
+            # Enforces drop_remainder=True to maintain consistency with the PennyLane compiled tape dimensions.
             dataset = tf.data.Dataset.from_tensor_slices((self.x_test, self.y_test)).batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
             
             total_loss = 0.0
             all_pred_probs = []
 
             for x_batch, y_batch in dataset:
-                probs, batch_loss = self.eval_step(x_batch, y_batch, v_fe_k, v_fe_b, v_q, v_cl_k, v_cl_b)
+                features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
                 
+                # Executes the quantum circuit using implicitly batched inputs and unbatched parameters.
+                q_outputs_tuple = self.local_qnode(features, v_q)
+                q_outputs = tf.cast(tf.stack(q_outputs_tuple, axis=1), tf.float64)
+                
+                logits = tf.matmul(q_outputs, v_cl_k) + v_cl_b
+                probs = tf.nn.softmax(logits)
+                
+                batch_loss = loss_fn(y_batch, probs)
                 total_loss += batch_loss.numpy() * len(x_batch)
                 all_pred_probs.extend(probs.numpy())
                 
@@ -431,7 +434,7 @@ if __name__ == "__main__":
     fl.simulation.start_simulation(
         client_fn=client_fn,
         num_clients=NUM_CLIENTS,
-        config=fl.server.ServerConfig(num_rounds=5),
+        config=fl.server.ServerConfig(num_rounds=2),
         strategy=strategy,
         # Allocates 0.5 GPU capability per client, enforcing exactly two parallel operational clients inside Ray.
         client_resources={"num_cpus": 1.0, "num_gpus": 0.5},
