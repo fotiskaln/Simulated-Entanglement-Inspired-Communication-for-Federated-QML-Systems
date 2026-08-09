@@ -137,7 +137,7 @@ class FlowerClient(fl.client.NumPyClient):
     @tf.function(autograph=False)
     def train_step(self, x_batch, y_batch, v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b, binary_mask, optimizer):
         """
-        Executes a compiled forward and backward pass. Safely handles type boundaries between C++ and PennyLane.
+        Executes a compiled forward and backward pass. Guarantees uniform float64 precision across the gradient tape.
         """
         loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
         
@@ -146,24 +146,21 @@ class FlowerClient(fl.client.NumPyClient):
             
             def _qnode_caller(feat):
                 res_tuple = self.local_qnode(feat, v_q_full)
-                # Επιστρέφουμε απευθείας το stack χωρίς cast, αφήνοντας το native dtype του PennyLane
-                return tf.stack(res_tuple) 
+                # Casts the output to float64 INSIDE the caller before returning it to map_fn.
+                return tf.cast(tf.stack(res_tuple), tf.float64)
                 
-            # Ορίζουμε το output signature στο tf.float32 (το "float" που βλέπει το C++ backend)
-            q_outputs_32 = tf.map_fn(
+            # Restores the signature to float64 to match the gradient tape expectations.
+            q_outputs = tf.map_fn(
                 _qnode_caller,
                 features,
-                fn_output_signature=tf.TensorSpec(shape=(3,), dtype=tf.float32)
+                fn_output_signature=tf.TensorSpec(shape=(3,), dtype=tf.float64)
             )
-            
-            # Κάνουμε το cast σε float64 ΜΕΤΑ το map_fn για να ταιριάζει με το υπόλοιπο δίκτυο
-            q_outputs = tf.cast(q_outputs_32, tf.float64)
             q_outputs = tf.ensure_shape(q_outputs, [None, 3])
             
             logits = tf.nn.softmax(tf.matmul(q_outputs, v_cl_k) + v_cl_b)
             y_batch = tf.reshape(y_batch, [-1])
             loss_value = loss_fn(y_batch, logits)
-        
+            
         trainable_vars = [v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b]
         grads = tape.gradient(loss_value, trainable_vars)
         
@@ -184,15 +181,14 @@ class FlowerClient(fl.client.NumPyClient):
         
         def _qnode_caller(feat):
             res_tuple = self.local_qnode(feat, v_q_full)
-            return tf.stack(res_tuple)
+            # Applies the identical casting logic for evaluation consistency.
+            return tf.cast(tf.stack(res_tuple), tf.float64)
             
-        q_outputs_32 = tf.map_fn(
+        q_outputs = tf.map_fn(
             _qnode_caller,
             features,
-            fn_output_signature=tf.TensorSpec(shape=(3,), dtype=tf.float32)
+            fn_output_signature=tf.TensorSpec(shape=(3,), dtype=tf.float64)
         )
-        
-        q_outputs = tf.cast(q_outputs_32, tf.float64)
         q_outputs = tf.ensure_shape(q_outputs, [None, 3])
         
         logits = tf.matmul(q_outputs, v_cl_k) + v_cl_b
@@ -202,7 +198,6 @@ class FlowerClient(fl.client.NumPyClient):
         loss_value = loss_fn(y_batch, probs)
         
         return probs, loss_value
-
     def fit(self, parameters, config):
         """
         Initiates the local training cycle utilizing shared-seed entanglement simulation for parameter sparsity.
