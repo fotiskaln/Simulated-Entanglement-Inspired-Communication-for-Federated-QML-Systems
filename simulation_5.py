@@ -270,10 +270,12 @@ class FlowerClient(fl.client.NumPyClient):
             
             loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
             batch_size = 64
+            # Enforces drop_remainder=True to maintain consistency with the PennyLane compiled tape dimensions.
             dataset = tf.data.Dataset.from_tensor_slices((self.x_test, self.y_test)).batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
             
             total_loss = 0.0
             all_pred_probs = []
+            all_true_labels = [] # <-- ΠΡΟΣΘΗΚΗ: Συλλέγουμε τα πραγματικά (κομμένα) labels
 
             for x_batch, y_batch in dataset:
                 features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
@@ -287,22 +289,26 @@ class FlowerClient(fl.client.NumPyClient):
                 
                 batch_loss = loss_fn(y_batch, probs)
                 total_loss += batch_loss.numpy() * len(x_batch)
-                all_pred_probs.extend(probs.numpy())
                 
-            avg_loss = total_loss / len(self.x_test)
+                all_pred_probs.extend(probs.numpy())
+                all_true_labels.extend(y_batch.numpy()) # <-- ΠΡΟΣΘΗΚΗ
+                
+            # Μετατροπή σε Numpy Arrays
             y_pred_probs = np.array(all_pred_probs)
             y_pred = np.argmax(y_pred_probs, axis=1)
+            y_true = np.array(all_true_labels) # <-- Χρησιμοποιούμε τα κομμένα labels
             
-            accuracy = np.mean(y_pred == self.y_test)
+            avg_loss = total_loss / len(y_true)
+            accuracy = np.mean(y_pred == y_true)
             
             try:
-                auc_score = roc_auc_score(self.y_test, y_pred_probs, multi_class='ovr')
+                auc_score = roc_auc_score(y_true, y_pred_probs, multi_class='ovr')
             except ValueError:
                 auc_score = np.nan 
 
-            f1 = float(f1_score(self.y_test, y_pred, average='macro', zero_division=0))
-            precision = float(precision_score(self.y_test, y_pred, average='macro', zero_division=0))
-            recall = float(recall_score(self.y_test, y_pred, average='macro', zero_division=0))
+            f1 = float(f1_score(y_true, y_pred, average='macro', zero_division=0))
+            precision = float(precision_score(y_true, y_pred, average='macro', zero_division=0))
+            recall = float(recall_score(y_true, y_pred, average='macro', zero_division=0))
             
             metrics_dict = {
                 "accuracy": float(accuracy),
@@ -313,14 +319,13 @@ class FlowerClient(fl.client.NumPyClient):
                 "executions": 0.0 
             }
 
-            return float(avg_loss), len(self.x_test), metrics_dict
+            return float(avg_loss), len(y_true), metrics_dict
             
         except Exception as e:
             import traceback
             print(f"\n[CLIENT {self.cid} CRASH] A critical error occurred during the evaluate operation:")
             traceback.print_exc()
             raise e
-
 # ==========================================
 # 5. CLIENT FACTORY
 # ==========================================
