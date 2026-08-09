@@ -19,8 +19,8 @@ import tensorflow as tf
 import multiprocessing
 
 # Περιορισμός threads του TF για να μην "πνίξει" το Ray και το C++ backend του PennyLane
-tf.config.threading.set_inter_op_parallelism_threads(1)
-tf.config.threading.set_intra_op_parallelism_threads(1)
+#tf.config.threading.set_inter_op_parallelism_threads(1)
+#tf.config.threading.set_intra_op_parallelism_threads(1)
 
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2' 
 warnings.filterwarnings("ignore", message=".*complex128.*")
@@ -115,10 +115,8 @@ class FlowerClient(fl.client.NumPyClient):
             server_round = config.get("server_round", 1)
             activation_rate = 0.2 
             
-            # 1. Διαχωρισμός των παραμέτρων από τον Server
             w_fe_k, w_fe_b, w_q, w_cl_k, w_cl_b = parameters
             
-            # 2. Mask ΜΟΝΟ για το Κβαντικό Κύκλωμα (32 Παράμετροι)
             mask, selected_indices = generate_sparse_mask(
                 seed=server_round, 
                 total_params=QUANTUM_PARAMS, 
@@ -126,14 +124,14 @@ class FlowerClient(fl.client.NumPyClient):
             )
             inactive_indices = np.setdiff1d(np.arange(QUANTUM_PARAMS), selected_indices)
             
-            # 3. Μετατροπή σε TF Variables / Constants
             v_fe_k = tf.Variable(w_fe_k, dtype=tf.float64)
             v_fe_b = tf.Variable(w_fe_b, dtype=tf.float64)
             v_cl_k = tf.Variable(w_cl_k, dtype=tf.float64)
             v_cl_b = tf.Variable(w_cl_b, dtype=tf.float64)
             
-            idx_active = tf.reshape(tf.constant(selected_indices, dtype=tf.int32), [-1, 1])
-            idx_inactive = tf.reshape(tf.constant(inactive_indices, dtype=tf.int32), [-1, 1])
+            # ΒΕΛΤΙΣΤΟΠΟΙΗΣΗ: Απλά 1D Tensors, το reshape([-1,1]) έφυγε!
+            idx_active_1d = tf.constant(selected_indices, dtype=tf.int32)
+            idx_inactive_1d = tf.constant(inactive_indices, dtype=tf.int32)
             
             active_q_vars = tf.Variable(w_q[selected_indices], dtype=tf.float64)
             frozen_q_consts = tf.constant(w_q[inactive_indices], dtype=tf.float64)
@@ -141,57 +139,53 @@ class FlowerClient(fl.client.NumPyClient):
             optimizer = tf.keras.optimizers.Adam(learning_rate=0.01)
             loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
             
-            # Τοπικό QNode instantiation για αποφυγή crash
             local_qnode = create_qnode()
             
-            # Batching για αποφυγή OOM
             batch_size = 32
             dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train)).batch(batch_size).prefetch(tf.data.AUTOTUNE)
             
-            with qml.Tracker() as tracker:
-                for x_batch, y_batch in dataset:
-                    with tf.GradientTape() as tape:
-                        # Α. Dynamic Stitching ΜΟΝΟ στο Κβαντικό Array
-                        full_q_params = tf.tensor_scatter_nd_update(
-                            tf.zeros(QUANTUM_PARAMS, dtype=tf.float64), idx_active, active_q_vars
-                        )
-                        full_q_params = tf.tensor_scatter_nd_update(
-                            full_q_params, idx_inactive, frozen_q_consts
-                        )
-                        
-                        # Β. Κλασικό Feature Extractor
-                        features = tf.matmul(x_batch, v_fe_k) + v_fe_b
-                        features = tf.nn.relu(features)
-                        
-                        # Γ. Κβαντικό Forward Pass (ΧΩΡΙΣ map_fn, εκμετάλλευση native batching)
-                        q_outputs_raw = local_qnode(features, full_q_params) 
-                        q_outputs = tf.transpose(tf.stack(q_outputs_raw))
-                        q_outputs = tf.ensure_shape(tf.cast(q_outputs, tf.float64), [None, 3])
-                        
-                        # Δ. Κλασικός Classifier
-                        logits = tf.matmul(q_outputs, v_cl_k) + v_cl_b
-                        logits = tf.nn.softmax(logits)
-                        
-                        y_batch = tf.reshape(y_batch, [-1])
-                        loss_value = loss_fn(y_batch, logits)
+            # ΒΕΛΤΙΣΤΟΠΟΙΗΣΗ: Compilation σε C++ γραφικό περιβάλλον
+            @tf.function
+            def train_step(x_batch, y_batch):
+                with tf.GradientTape() as tape:
+                    # ΒΕΛΤΙΣΤΟΠΟΙΗΣΗ: Ακαριαία ένωση (Stitching) με 1 γραμμή
+                    full_q_params = tf.dynamic_stitch(
+                        [idx_active_1d, idx_inactive_1d], 
+                        [active_q_vars, frozen_q_consts]
+                    )
                     
-                    # Ζητάμε gradients ΜΟΝΟ για τις ενεργές μεταβλητές
-                    trainable_vars = [v_fe_k, v_fe_b, active_q_vars, v_cl_k, v_cl_b]
-                    grads = tape.gradient(loss_value, trainable_vars)
-                    optimizer.apply_gradients(zip(grads, trainable_vars))
+                    features = tf.matmul(x_batch, v_fe_k) + v_fe_b
+                    features = tf.nn.relu(features)
+                    
+                    q_outputs_raw = local_qnode(features, full_q_params) 
+                    q_outputs = tf.transpose(tf.stack(q_outputs_raw))
+                    q_outputs = tf.ensure_shape(tf.cast(q_outputs, tf.float64), [None, 3])
+                    
+                    logits = tf.matmul(q_outputs, v_cl_k) + v_cl_b
+                    logits = tf.nn.softmax(logits)
+                    
+                    y_batch = tf.reshape(y_batch, [-1])
+                    loss_value = loss_fn(y_batch, logits)
+                
+                trainable_vars = [v_fe_k, v_fe_b, active_q_vars, v_cl_k, v_cl_b]
+                grads = tape.gradient(loss_value, trainable_vars)
+                optimizer.apply_gradients(zip(grads, trainable_vars))
+
+            # ΒΕΛΤΙΣΤΟΠΟΙΗΣΗ: Tracking απευθείας στο device του τοπικού QNode
+            with qml.Tracker(local_qnode.device) as tracker:
+                for x_batch, y_batch in dataset:
+                    train_step(x_batch, y_batch)
             
-            # 6. Εξαγωγή του Payload για τον Server (Το Sparse κομμάτι)
             updated_active_q = active_q_vars.numpy()
             
             payload_to_send = [
                 v_fe_k.numpy(),
                 v_fe_b.numpy(),
-                updated_active_q,  # Στέλνουμε ΜΟΝΟ τα ενεργά κβαντικά βάρη!
+                updated_active_q,  
                 v_cl_k.numpy(),
                 v_cl_b.numpy()
             ]
             
-            # Ενημέρωση τοπικών βαρών
             self.current_weights = [
                 payload_to_send[0], payload_to_send[1],
                 np.copy(w_q), 
@@ -201,7 +195,6 @@ class FlowerClient(fl.client.NumPyClient):
 
             executions = tracker.totals.get('executions', 0)
             
-            # Υπολογισμός Bandwidth Cost (Το κέρδος από τον Sparse αλγόριθμο φαίνεται εδώ)
             total_params_sent = sum(w.size for w in payload_to_send)
             payload_kb = (total_params_sent * 8) / 1024
             print(f"[Client {self.cid}] Uplink: {total_params_sent} params | {payload_kb:.2f} KB | Executions: {executions}")
@@ -213,7 +206,7 @@ class FlowerClient(fl.client.NumPyClient):
             print(f"\n[CLIENT {self.cid} CRASH] Σφάλμα στο fit:")
             traceback.print_exc()
             raise e
-
+        
     def evaluate(self, parameters, config):
         try:
             w_fe_k, w_fe_b, w_q, w_cl_k, w_cl_b = parameters
