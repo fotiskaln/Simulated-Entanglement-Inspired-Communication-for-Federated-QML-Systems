@@ -18,7 +18,6 @@ except ImportError:
     pass
 
 import tensorflow as tf
-import gc
 import multiprocessing
 import numpy as np
 
@@ -319,6 +318,7 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
         if not results:
             return None, {}
 
+        # Ο Server αναδημιουργεί τη μάσκα για να ξέρει πού να βάλει τα sparse updates
         mask, selected_indices = generate_sparse_mask(
             seed=server_round, 
             total_params=self.QUANTUM_PARAMS, 
