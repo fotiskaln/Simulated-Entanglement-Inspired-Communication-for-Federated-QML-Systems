@@ -21,6 +21,9 @@ except ImportError:
 import numpy as np
 import tensorflow as tf
 
+import autoray
+autoray.autoray._FUNCS[('tensorflow', 'unstack')] = tf.unstack
+
 # Configures dynamic GPU memory growth to prevent Ray out-of-memory errors on T4 GPUs.
 gpus = tf.config.list_physical_devices('GPU')
 if gpus:
