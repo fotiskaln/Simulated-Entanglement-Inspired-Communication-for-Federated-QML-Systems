@@ -109,11 +109,9 @@ def aggregate_metrics(metrics):
         
     return agg_metrics
 
+
 # ==========================================
-# 4. FLOWER CLIENT (Static Graph Optimized)
-# ==========================================
-# ==========================================
-# 4. FLOWER CLIENT (Static Graph & Broadcast Optimized)
+# 4. FLOWER CLIENT 
 # ==========================================
 class FlowerClient(fl.client.NumPyClient):
     """
@@ -127,7 +125,7 @@ class FlowerClient(fl.client.NumPyClient):
         self.y_test = y_test
         self.current_weights = [np.copy(w) for w in dummy_weights]
         
-        # Instantiates the QNode strictly once during client initialization to avoid TensorFlow AutoGraph retracing errors.
+        # Instantiates the QNode strictly once during client initialization to maintain graph stability.
         self.local_qnode = create_qnode()
 
     def get_parameters(self, config):
@@ -136,10 +134,11 @@ class FlowerClient(fl.client.NumPyClient):
         """
         return self.current_weights
 
-    @tf.function
+    # Disables AutoGraph to prevent TensorFlow from mangling PennyLane's internal Python abstractions.
+    @tf.function(autograph=False)
     def train_step(self, x_batch, y_batch, v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b, binary_mask, optimizer):
         """
-        Executes a single, static-graph compiled forward and backward pass, applying explicit parameter tiling and gradient masking.
+        Executes a single, static-graph compiled forward and backward pass using implicit broadcasting and gradient masking.
         """
         loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
         
@@ -147,15 +146,9 @@ class FlowerClient(fl.client.NumPyClient):
             # Executes the classical feature extraction layer.
             features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
             
-            # Extracts the dynamic batch dimension.
-            batch_dim = tf.shape(features)[0]
-            
-            # Explicitly tiles the quantum parameters to match the feature batch dimension.
-            # Bypasses the PennyLane #4462 broadcasting limitation during parameter-shift gradient computation.
-            v_q_batched = tf.tile(tf.expand_dims(v_q_full, 0), [batch_dim, 1])
-            
-            # Executes the quantum circuit using explicitly batched features and parameters.
-            q_outputs_tuple = self.local_qnode(features, v_q_batched) 
+            # Passes 1D parameters directly. PennyLane handles input broadcasting natively.
+            # Bypasses issue #4462 by avoiding explicit parameter tiling.
+            q_outputs_tuple = self.local_qnode(features, v_q_full) 
             
             # Stacks the tuple returned by PennyLane and formats the tensor structure for the subsequent layer.
             q_outputs = tf.cast(tf.stack(q_outputs_tuple, axis=1), tf.float64)
@@ -166,8 +159,7 @@ class FlowerClient(fl.client.NumPyClient):
             y_batch = tf.reshape(y_batch, [-1])
             loss_value = loss_fn(y_batch, logits)
         
-        # Computes the full parameter gradients. 
-        # TensorFlow natively aggregates the gradients across the tiled batch dimension for v_q_full.
+        # Computes the full parameter gradients utilizing the parameter-shift rule implicitly.
         trainable_vars = [v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b]
         grads = tape.gradient(loss_value, trainable_vars)
         
@@ -212,7 +204,8 @@ class FlowerClient(fl.client.NumPyClient):
             optimizer = tf.keras.optimizers.Adam(learning_rate=0.01)
             
             batch_size = 32
-            dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train)).batch(batch_size).prefetch(tf.data.AUTOTUNE)
+            # Enforces drop_remainder=True to guarantee static graph stability and prevent batch mismatch errors.
+            dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train)).batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
             
             # Iterates through the local dataset to train the active subset of parameters.
             with qml.Tracker() as tracker:
@@ -267,7 +260,8 @@ class FlowerClient(fl.client.NumPyClient):
             
             loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
             batch_size = 64
-            dataset = tf.data.Dataset.from_tensor_slices((self.x_test, self.y_test)).batch(batch_size).prefetch(tf.data.AUTOTUNE)
+            # Enforces drop_remainder=True to maintain consistency with the PennyLane compiled tape dimensions.
+            dataset = tf.data.Dataset.from_tensor_slices((self.x_test, self.y_test)).batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
             
             total_loss = 0.0
             all_pred_probs = []
@@ -275,14 +269,8 @@ class FlowerClient(fl.client.NumPyClient):
             for x_batch, y_batch in dataset:
                 features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
                 
-                # Extracts the dynamic batch dimension for evaluation inputs.
-                batch_dim = tf.shape(features)[0]
-                
-                # Explicitly tiles the quantum parameters to prevent broadcasting discrepancies during inference.
-                v_q_batched = tf.tile(tf.expand_dims(v_q, 0), [batch_dim, 1])
-                
-                # Executes the quantum circuit using explicitly batched inputs and parameters.
-                q_outputs_tuple = self.local_qnode(features, v_q_batched)
+                # Executes the quantum circuit using implicitly batched inputs and unbatched parameters.
+                q_outputs_tuple = self.local_qnode(features, v_q)
                 q_outputs = tf.cast(tf.stack(q_outputs_tuple, axis=1), tf.float64)
                 
                 logits = tf.matmul(q_outputs, v_cl_k) + v_cl_b
