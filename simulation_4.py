@@ -1,12 +1,11 @@
 # ==========================================
-# 1. SETUP, PROTOBUF FIX & THREAD LOCKING
+# 1. SETUP, PROTOBUF FIX & GPU CONFIGURATION
 # ==========================================
 import os
 import logging
 import warnings
+import multiprocessing
 
-# Αποκλειστική χρήση CPU (Ιδανικό για απλό Colab)
-os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2' 
 
 try:
@@ -17,11 +16,24 @@ try:
 except ImportError:
     pass
 
-import tensorflow as tf
-import multiprocessing
 import numpy as np
+import tensorflow as tf
 
-# Αποτροπή thread contention στους 2 πυρήνες του Colab
+# --- DYNAMIC GPU MEMORY GROWTH (Κρίσιμο για T4 GPU και Ray) ---
+gpus = tf.config.list_physical_devices('GPU')
+if gpus:
+    try:
+        # Αποτρέπει το TF από το να δεσμεύσει όλη τη VRAM (16GB) με τη μία
+        for gpu in gpus:
+            tf.config.experimental.set_memory_growth(gpu, True)
+        print(f"[*] Detected GPU: {gpus[0].name}. Dynamic Memory Growth Enabled.")
+    except RuntimeError as e:
+        print(e)
+else:
+    print("[!] No GPU detected. Running on CPU.")
+# --------------------------------------------------------------
+
+# Αποτροπή CPU thread contention (συνεχίζουμε να το χρειαζόμαστε για τη διαχείριση του Colab)
 tf.config.threading.set_inter_op_parallelism_threads(1)
 tf.config.threading.set_intra_op_parallelism_threads(1)
 
@@ -35,7 +47,7 @@ logger = tf.get_logger()
 logger.setLevel(logging.ERROR)
 logger.addFilter(ComplexWarningFilter())
 
-# Ενεργοποίηση αυστηρού float64 για συμβατότητα με PennyLane
+# Ενεργοποίηση αυστηρού float64 για συμβατότητα του TF με το PennyLane
 tf.keras.backend.set_floatx('float64')
 
 import flwr as fl
@@ -44,6 +56,7 @@ import pennylane as qml
 from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
 from flwr_datasets import FederatedDataset
 
+# Εισαγωγή τοπικών modules
 from src.federated.new_shared_seed import generate_sparse_mask
 from src.quantum_models.qnn_pennylane import build_feature_extractor, build_classifier, create_qnode
 
@@ -62,11 +75,11 @@ temp_fe = build_feature_extractor(N_FEATURES)
 temp_cl = build_classifier(NUM_CLASSES)
 temp_cl.build((None, 3))
 
-# Αρχικοποίηση Global Βαρών (Server)
+# Αρχικοποίηση Global Βαρών (Server State)
 dummy_weights = [
     temp_fe.layers[0].kernel.numpy().astype(np.float64),          
     temp_fe.layers[0].bias.numpy().astype(np.float64),            
-    np.random.uniform(0, 2*np.pi, QUANTUM_PARAMS).astype(np.float64),         
+    np.random.uniform(0, 2 * np.pi, QUANTUM_PARAMS).astype(np.float64),         
     temp_cl.layers[0].kernel.numpy().astype(np.float64),          
     temp_cl.layers[0].bias.numpy().astype(np.float64)             
 ] 
@@ -79,8 +92,10 @@ print(f"[*] Server initialized with Decoupled Hybrid Model. Quantum Params: {QUA
 def aggregate_metrics(metrics):
     if not metrics:
         return {}
+    
     total_examples = sum([num_examples for num_examples, _ in metrics])
     agg_metrics = {}
+    
     for key in metrics[0][1].keys():
         valid_metrics = [(num, m[key]) for num, m in metrics if not np.isnan(m[key])]
         if not valid_metrics:
@@ -88,6 +103,7 @@ def aggregate_metrics(metrics):
             continue
         valid_total = sum([num for num, _ in valid_metrics])
         agg_metrics[key] = sum([val * num for num, val in valid_metrics]) / valid_total
+        
     return agg_metrics
 
 # ==========================================
@@ -105,37 +121,29 @@ class FlowerClient(fl.client.NumPyClient):
     def get_parameters(self, config):
         return self.current_weights
 
-    # ΟTF Compiler δημιουργεί ένα σταθερό, blazing-fast C++ γράφημα
     @tf.function
     def train_step(self, x_batch, y_batch, v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b, binary_mask, optimizer, local_qnode):
         loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
         
         with tf.GradientTape() as tape:
-            # 1. Forward Pass
-            features = tf.matmul(x_batch, v_fe_k) + v_fe_b
-            features = tf.nn.relu(features)
+            # Το tf.matmul πλέον θα τρέχει στο GPU
+            features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
             
-            # Το v_q_full έχει σταθερό μέγεθος (32,) - Το JIT JIT Compile χτυπάει "διάνα"
             q_outputs_raw = local_qnode(features, v_q_full) 
-            q_outputs = tf.transpose(tf.stack(q_outputs_raw))
-            q_outputs = tf.cast(q_outputs, tf.float64)
+            q_outputs = tf.cast(tf.transpose(tf.stack(q_outputs_raw)), tf.float64)
             q_outputs = tf.ensure_shape(q_outputs, [None, 3])
             
-            logits = tf.matmul(q_outputs, v_cl_k) + v_cl_b
-            logits = tf.nn.softmax(logits)
-            
+            logits = tf.nn.softmax(tf.matmul(q_outputs, v_cl_k) + v_cl_b)
             y_batch = tf.reshape(y_batch, [-1])
             loss_value = loss_fn(y_batch, logits)
         
-        # 2. Υπολογισμός όλων των Gradients
         trainable_vars = [v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b]
         grads = tape.gradient(loss_value, trainable_vars)
         
-        # 3. GRADIENT MASKING: Μηδενισμός κλίσεων στις ανενεργές παραμέτρους
+        # GRADIENT MASKING
         masked_q_grad = grads[2] * binary_mask
         grads[2] = masked_q_grad
         
-        # 4. Εφαρμογή βαρών (Οι ανενεργές διατηρούν την τιμή τους αφού το step είναι 0)
         optimizer.apply_gradients(zip(grads, trainable_vars))
         
         return loss_value
@@ -147,23 +155,18 @@ class FlowerClient(fl.client.NumPyClient):
             
             w_fe_k, w_fe_b, w_q, w_cl_k, w_cl_b = parameters
             
-            # Shared Seed Logic
             mask, selected_indices = generate_sparse_mask(
                 seed=server_round, 
                 total_params=QUANTUM_PARAMS, 
                 activation_rate=activation_rate
             )
             
-            # Δημιουργία σταθερών TF Variables
             v_fe_k = tf.Variable(w_fe_k, dtype=tf.float64)
             v_fe_b = tf.Variable(w_fe_b, dtype=tf.float64)
             v_cl_k = tf.Variable(w_cl_k, dtype=tf.float64)
             v_cl_b = tf.Variable(w_cl_b, dtype=tf.float64)
-            
-            # To πλήρες κβαντικό διάνυσμα ως tf.Variable
             v_q_full = tf.Variable(w_q, dtype=tf.float64)
             
-            # Κατασκευή της δυαδικής μάσκας ως Tensor
             mask_array = np.zeros(QUANTUM_PARAMS, dtype=np.float64)
             mask_array[selected_indices] = 1.0
             binary_mask = tf.constant(mask_array, dtype=tf.float64)
@@ -178,19 +181,17 @@ class FlowerClient(fl.client.NumPyClient):
                 for x_batch, y_batch in dataset:
                     self.train_step(x_batch, y_batch, v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b, binary_mask, optimizer, local_qnode)
             
-            # Εξαγωγή ΜΟΝΟ των ενεργών βαρών για αποστολή (Διατήρηση χαμηλού communication cost)
             updated_full_q = v_q_full.numpy()
             updated_active_q = updated_full_q[selected_indices]
             
             payload_to_send = [
                 v_fe_k.numpy(),
                 v_fe_b.numpy(),
-                updated_active_q, # Αποστολή π.χ. 6 παραμέτρων αντί για 32
+                updated_active_q,  
                 v_cl_k.numpy(),
                 v_cl_b.numpy()
             ]
             
-            # Αποθήκευση τοπικά
             self.current_weights = [
                 payload_to_send[0], payload_to_send[1],
                 updated_full_q, 
@@ -211,7 +212,6 @@ class FlowerClient(fl.client.NumPyClient):
             raise e
 
     def evaluate(self, parameters, config):
-        # ... Ο κώδικας evaluate παραμένει ακριβώς όπως τον είχες στην Εκδοχή 1 ...
         try:
             w_fe_k, w_fe_b, w_q, w_cl_k, w_cl_b = parameters
             
@@ -227,8 +227,8 @@ class FlowerClient(fl.client.NumPyClient):
             
             total_loss = 0.0
             all_pred_probs = []
-
             local_qnode = create_qnode()  
+
             for x_batch, y_batch in dataset:
                 features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
                 
@@ -318,7 +318,6 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
         if not results:
             return None, {}
 
-        # Ο Server αναδημιουργεί τη μάσκα για να ξέρει πού να βάλει τα sparse updates
         mask, selected_indices = generate_sparse_mask(
             seed=server_round, 
             total_params=self.QUANTUM_PARAMS, 
@@ -345,7 +344,6 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
 
         self.global_weights[0] = agg_fe_k
         self.global_weights[1] = agg_fe_b
-        # Ο Server επανασυνθέτει το Global State βάζοντας τα received sparse weights στις σωστές θέσεις
         self.global_weights[2][selected_indices] = agg_q_sparse 
         self.global_weights[3] = agg_cl_k
         self.global_weights[4] = agg_cl_b
@@ -353,10 +351,9 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
         return fl.common.ndarrays_to_parameters(self.global_weights), {}
 
 # ==========================================
-# 7. START SIMULATION (Colab CPU Profile)
+# 7. START SIMULATION (Optimized for T4 GPU)
 # ==========================================
 if __name__ == "__main__":
-    # Στο δωρεάν Colab, έχουμε πρακτικά 2 vCPUs
     strategy = SeedSynchronizedStrategy(
         activation_rate=0.2,
         fraction_fit=0.5,
@@ -367,18 +364,19 @@ if __name__ == "__main__":
         evaluate_metrics_aggregation_fn=aggregate_metrics 
     )
     
-    print(f"[*] Starting Flower Simulation specifically optimized for Google Colab CPU...")
+    print(f"[*] Starting Flower Simulation specifically optimized for GPU execution...")
     
     fl.simulation.start_simulation(
         client_fn=client_fn,
         num_clients=NUM_CLIENTS,
         config=fl.server.ServerConfig(num_rounds=5),
         strategy=strategy,
-        # Αναθέτουμε 1 CPU ανά Client. Με max 2 διαθέσιμους πυρήνες, το Ray θα τρέχει 2 clients ταυτόχρονα.
-        client_resources={"num_cpus": 1.0, "num_gpus": 0.0},
+        # Ορισμός 0.5 GPU ανά Client. Το Ray θα τρέξει 2 clients παράλληλα, 
+        # μοιράζοντας την T4 GPU (50% στον καθένα).
+        client_resources={"num_cpus": 1.0, "num_gpus": 0.5},
         ray_init_args={
             "num_cpus": 2, 
-            "num_gpus": 0.0, 
+            "num_gpus": 1.0, 
             "_node_ip_address": "127.0.0.1"
         }
     )
