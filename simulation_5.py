@@ -188,7 +188,7 @@ class FlowerClient(fl.client.NumPyClient):
         """
         try:
             server_round = config.get("server_round", 1)
-            activation_rate = 0.2 
+            activation_rate = config.get("activation_rate", 0.2) ########################## set activation rate arg or fall bal to 20%
             
             w_fe_k, w_fe_b, w_q, w_cl_k, w_cl_b = parameters
             
@@ -427,6 +427,20 @@ import os
 import json
 from datetime import datetime
 
+# ---> [ΔΙΟΡΘΩΣΗ: Προσθήκη custom JSON Encoder για την αποφυγή TypeError με τα NumPy types που επιστρέφει το Flower]
+class NumpyEncoder(json.JSONEncoder):
+    """ Custom encoder for numpy data types """
+    def default(self, obj):
+        if isinstance(obj, np.ndarray):
+            return obj.tolist()
+        if isinstance(obj, np.floating):
+            return float(obj)
+        if isinstance(obj, np.integer):
+            return int(obj)
+        if isinstance(obj, tuple):
+            return list(obj)
+        return super(NumpyEncoder, self).default(obj)
+
 # ==========================================
 # 7. START SIMULATION (Optimized for GPU & Colab)
 # ==========================================
@@ -436,12 +450,20 @@ if __name__ == "__main__":
     parser.add_argument('--clients', type=int, default=10, help='Total number of clients')
     parser.add_argument('--activation_rate', type=float, default=0.2, help='Activation rate for sparse masking')
     parser.add_argument('--rounds', type=int, default=5, help='Number of federated rounds')
-    args = parser.parse_args()
+
+    args, _ = parser.parse_known_args()  ########################################## Added this to ignore preset arguments
 
     NUM_CLIENTS = args.clients
 
+    def fit_config(server_round: int): #################### Added this to get arg info
+        return {
+            "server_round": server_round,
+            "activation_rate": args.activation_rate
+        }
+
     strategy = SeedSynchronizedStrategy(
         activation_rate=args.activation_rate,
+        on_fit_config_fn=fit_config, ################## Set this to give arg
         fraction_fit=1.0,
         fraction_evaluate=1.0,
         min_fit_clients=2,
@@ -468,20 +490,27 @@ if __name__ == "__main__":
         }
     )
 
-    # ==========================================
-    # 8. ΑΥΤΟΜΑΤΗ ΑΠΟΘΗΚΕΥΣΗ ΣΤΟ GOOGLE DRIVE
-    # ==========================================
+# ==========================================
+# 8. ΑΥΤΟΜΑΤΗ ΑΠΟΘΗΚΕΥΣΗ ΣΤΟ GOOGLE DRIVE
+# ==========================================
     
-    # 1. Δημιουργία του φακέλου 'results' μέσα στο τρέχον directory
-    results_dir = "results"
+    # ΔΙΟΡΘΩΣΗ 3: Πραγματικό Mount του Drive στο Colab
+    try:
+        from google.colab import drive
+        drive.mount('/content/drive')
+        # Δημιουργεί έναν φάκελο στο πραγματικό σας Drive
+        results_dir = "/content/drive/MyDrive/qintern2026_results"
+    except ImportError:
+        # Fallback αν το τρέξετε ποτέ τοπικά στα μηχανήματα της ΣΗΜΜΥ (όχι στο Colab)
+        results_dir = "results"
+        
     os.makedirs(results_dir, exist_ok=True)
     
-    # 2. Φτιάχνουμε το όνομα του αρχείου
+    # Φτιάχνουμε το όνομα του αρχείου
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"results_clients_{NUM_CLIENTS}_rate_{args.activation_rate}_{timestamp}.json"
-    
-    # 3. Ενώνουμε το path του φακέλου με το όνομα του αρχείου
     filepath = os.path.join(results_dir, filename)
+    
     
     # 4. Εξάγουμε τα δεδομένα
     results_dict = {
@@ -492,6 +521,6 @@ if __name__ == "__main__":
     
     # 5. Γράφουμε το αρχείο στον νέο φάκελο
     with open(filepath, 'w') as f:
-        json.dump(results_dict, f, indent=4)
+        json.dump(results_dict, f, indent=4, cls=NumpyEncoder)
         
     print(f"\n[*] SUCCESS: Τα αποτελέσματα αποθηκεύτηκαν στο: {filepath}")
