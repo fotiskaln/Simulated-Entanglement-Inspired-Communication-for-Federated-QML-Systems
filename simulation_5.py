@@ -419,12 +419,26 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
         
         return fl.common.ndarrays_to_parameters(self.global_weights), {}
 
+
+
+import argparse
+import multiprocessing
+
 # ==========================================
-# 7. START SIMULATION (Optimized for GPU)
+# 7. START SIMULATION (Optimized for GPU & Colab)
 # ==========================================
 if __name__ == "__main__":
+    # 1. Setup Argparse για εύκολη εκτέλεση διαφορετικών πειραμάτων
+    parser = argparse.ArgumentParser(description='Simulated Entanglement FQML')
+    parser.add_argument('--clients', type=int, default=10, help='Total number of clients')
+    parser.add_argument('--activation_rate', type=float, default=0.2, help='Activation rate for sparse masking')
+    parser.add_argument('--rounds', type=int, default=5, help='Number of federated rounds')
+    args = parser.parse_args()
+
+    NUM_CLIENTS = args.clients
+
     strategy = SeedSynchronizedStrategy(
-        activation_rate=0.2,
+        activation_rate=args.activation_rate,
         fraction_fit=0.5,
         fraction_evaluate=0.5,
         min_fit_clients=2,
@@ -433,18 +447,22 @@ if __name__ == "__main__":
         evaluate_metrics_aggregation_fn=aggregate_metrics 
     )
     
-    print(f"[*] Starting Flower Simulation specifically optimized for parallel GPU execution...")
+    print(f"[*] Starting Flower Simulation (Clients: {NUM_CLIENTS}, Active Params: {args.activation_rate*100}%)")
+    
+    # 2. Αφήνουμε το σύστημα να δει πόσα CPU cores έχει το Colab Pro πραγματικά
+    available_cpus = multiprocessing.cpu_count()
     
     fl.simulation.start_simulation(
         client_fn=client_fn,
         num_clients=NUM_CLIENTS,
-        config=fl.server.ServerConfig(num_rounds=5),
+        config=fl.server.ServerConfig(num_rounds=args.rounds),
         strategy=strategy,
-        # Allocates 0.5 GPU capability per client, enforcing exactly two parallel operational clients inside Ray.
-        client_resources={"num_cpus": 1.0, "num_gpus": 0.5},
+        # 0.5 GPU ανά client σημαίνει 2 clients παράλληλα. 
+        # Αν έχετε Memory Error στο Colab, αλλάξτε το σε 1.0
+        client_resources={"num_cpus": 2.0, "num_gpus": 0.5},
         ray_init_args={
-            "num_cpus": 2, 
-            "num_gpus": 1.0, 
+            "num_cpus": available_cpus, # <-- Auto-detect CPU cores 
+            "num_gpus": 1.0,            # <-- Το Colab δίνει 1 GPU
             "_node_ip_address": "127.0.0.1"
         }
     )
