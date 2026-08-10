@@ -423,6 +423,9 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
 
 import argparse
 import multiprocessing
+import os
+import json
+from datetime import datetime
 
 # ==========================================
 # 7. START SIMULATION (Optimized for GPU & Colab)
@@ -439,8 +442,8 @@ if __name__ == "__main__":
 
     strategy = SeedSynchronizedStrategy(
         activation_rate=args.activation_rate,
-        fraction_fit=0.5,
-        fraction_evaluate=0.5,
+        fraction_fit=1.0,
+        fraction_evaluate=1.0,
         min_fit_clients=2,
         min_evaluate_clients=2,
         min_available_clients=NUM_CLIENTS,
@@ -452,17 +455,43 @@ if __name__ == "__main__":
     # 2. Αφήνουμε το σύστημα να δει πόσα CPU cores έχει το Colab Pro πραγματικά
     available_cpus = multiprocessing.cpu_count()
     
-    fl.simulation.start_simulation(
+    history = fl.simulation.start_simulation(
         client_fn=client_fn,
         num_clients=NUM_CLIENTS,
         config=fl.server.ServerConfig(num_rounds=args.rounds),
         strategy=strategy,
-        # 0.5 GPU ανά client σημαίνει 2 clients παράλληλα. 
-        # Αν έχετε Memory Error στο Colab, αλλάξτε το σε 1.0
         client_resources={"num_cpus": 2.0, "num_gpus": 0.5},
         ray_init_args={
-            "num_cpus": available_cpus, # <-- Auto-detect CPU cores 
-            "num_gpus": 1.0,            # <-- Το Colab δίνει 1 GPU
+            "num_cpus": available_cpus, 
+            "num_gpus": 1.0,            
             "_node_ip_address": "127.0.0.1"
         }
     )
+
+    # ==========================================
+    # 8. ΑΥΤΟΜΑΤΗ ΑΠΟΘΗΚΕΥΣΗ ΣΤΟ GOOGLE DRIVE
+    # ==========================================
+    
+    # 1. Δημιουργία του φακέλου 'results' μέσα στο τρέχον directory
+    results_dir = "results"
+    os.makedirs(results_dir, exist_ok=True)
+    
+    # 2. Φτιάχνουμε το όνομα του αρχείου
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"results_clients_{NUM_CLIENTS}_rate_{args.activation_rate}_{timestamp}.json"
+    
+    # 3. Ενώνουμε το path του φακέλου με το όνομα του αρχείου
+    filepath = os.path.join(results_dir, filename)
+    
+    # 4. Εξάγουμε τα δεδομένα
+    results_dict = {
+        "losses_distributed": history.losses_distributed,
+        "metrics_distributed": history.metrics_distributed,
+        "metrics_centralized": history.metrics_centralized
+    }
+    
+    # 5. Γράφουμε το αρχείο στον νέο φάκελο
+    with open(filepath, 'w') as f:
+        json.dump(results_dict, f, indent=4)
+        
+    print(f"\n[*] SUCCESS: Τα αποτελέσματα αποθηκεύτηκαν στο: {filepath}")
