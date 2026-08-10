@@ -491,26 +491,19 @@ if __name__ == "__main__":
     )
 
 # ==========================================
-# 8. ΑΥΤΟΜΑΤΗ ΑΠΟΘΗΚΕΥΣΗ ΣΤΟ GOOGLE DRIVE
+# 8. ΑΥΤΟΜΑΤΗ ΑΠΟΘΗΚΕΥΣΗ ΣΤΟ REPOSITORY
 # ==========================================
+    # Εντοπίζει δυναμικά τον φάκελο από τον οποίο τρέχει το script (το root του repo)
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__)) if '__file__' in globals() else os.getcwd()
     
-    # ΔΙΟΡΘΩΣΗ 3: Πραγματικό Mount του Drive στο Colab
-    try:
-        from google.colab import drive
-        drive.mount('/content/drive')
-        # Δημιουργεί έναν φάκελο στο πραγματικό σας Drive
-        results_dir = "/content/drive/MyDrive/qintern2026_results"
-    except ImportError:
-        # Fallback αν το τρέξετε ποτέ τοπικά στα μηχανήματα της ΣΗΜΜΥ (όχι στο Colab)
-        results_dir = "results"
-        
+    # Δημιουργεί τον φάκελο qintern2026_results μέσα στο repo
+    results_dir = os.path.join(BASE_DIR, "qintern2026_results")
     os.makedirs(results_dir, exist_ok=True)
     
     # Φτιάχνουμε το όνομα του αρχείου
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"results_clients_{NUM_CLIENTS}_rate_{args.activation_rate}_{timestamp}.json"
     filepath = os.path.join(results_dir, filename)
-    
     
     # 4. Εξάγουμε τα δεδομένα
     results_dict = {
@@ -519,7 +512,7 @@ if __name__ == "__main__":
         "metrics_centralized": history.metrics_centralized
     }
     
-    # 5. Γράφουμε το αρχείο στον νέο φάκελο
+    # 5. Γράφουμε το αρχείο
     with open(filepath, 'w') as f:
         json.dump(results_dict, f, indent=4, cls=NumpyEncoder)
         
