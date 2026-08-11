@@ -60,7 +60,7 @@ from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_sco
 from flwr_datasets import FederatedDataset
 
 from src.federated.new_shared_seed import generate_sparse_mask
-from src.quantum_models.qnn_pennylane import build_feature_extractor, build_classifier, create_qnode
+from src.quantum_models.qnn_pennylane_adjoint import build_feature_extractor, build_classifier, create_qnode
 
 # ==========================================
 # 2. DATA LOAD & CONSTANTS
