@@ -60,7 +60,7 @@ from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_sco
 from flwr_datasets import FederatedDataset
 
 from src.federated.new_shared_seed import generate_sparse_mask
-from src.quantum_models.qnn_pennylane_adjoint import build_feature_extractor, build_classifier, create_qnode
+from src.quantum_models.qnn_pennylane import build_feature_extractor, build_classifier, create_qnode
 
 # ==========================================
 # 2. DATA LOAD & CONSTANTS
@@ -159,9 +159,9 @@ class FlowerClient(fl.client.NumPyClient):
     @tf.function(autograph=False)
     def train_step(self, x_batch, y_batch, v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b, binary_mask, optimizer):
         """
-        Εκτελεί ένα compiled forward/backward pass. 
-        Χρησιμοποιεί tf.stop_gradient για την προσομοίωση παραμετρικής αραιότητας (sparsity) 
-        σταματώντας τη ροή της παραγώγου πριν την είσοδο στον QNode.
+        Εκτελεί ένα compiled forward/backward pass.
+        Διασπά τον quantum tensor σε scalars (tf.unstack) για να επιτρέψει στο PennyLane
+        να αγνοήσει φυσικά (hardware level) τα parameter-shifts για τις παγωμένες παραμέτρους.
         """
         loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
         
@@ -169,32 +169,31 @@ class FlowerClient(fl.client.NumPyClient):
             # 1. Κλασικό Feature Extraction (Εξαγωγή Χαρακτηριστικών)
             features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
             
-            # 2. Διαχωρισμός Ενεργών και Μη-Ενεργών Κβαντικών Παραμέτρων (Forward-Pass Masking)
+            # 2. Διαχωρισμός Ενεργών και Μη-Ενεργών Κβαντικών Παραμέτρων
             active_params = v_q_full * binary_mask
-            
-            # Το tf.stop_gradient λειτουργεί ως "φράγμα". 
             frozen_params = tf.stop_gradient(v_q_full * (1.0 - binary_mask))
             
             # 3. Ανασύνθεση του tensor (Shape: [32])
             v_q_effective = active_params + frozen_params
             
-            # 4. Κβαντικό Επίπεδο: Περνάμε το masked tensor αντί για το αρχικό
-            q_outputs_tuple = self.local_qnode(features, v_q_effective) 
+            # 4. Η ΚΡΙΣΙΜΗ ΑΛΛΑΓΗ: Αποσύνθεση του tensor σε λίστα από 32 βαθμωτούς (scalars)
+            v_q_list = tf.unstack(v_q_effective)
             
-            # Μορφοποίηση εξόδου κβαντικού κυκλώματος
+            # 5. Κβαντικό Επίπεδο: Περνάμε τη λίστα αντί για τον ενιαίο tensor
+            q_outputs_tuple = self.local_qnode(features, v_q_list)
+            
+            # 6. Μορφοποίηση εξόδου κβαντικού κυκλώματος
             q_outputs = tf.cast(tf.stack(q_outputs_tuple, axis=1), tf.float64)
             q_outputs = tf.ensure_shape(q_outputs, [None, 3])
             
-            # 5. Κλασική Ταξινόμηση (Classification) και υπολογισμός Loss
+            # 7. Κλασική Ταξινόμηση (Classification) και υπολογισμός Loss
             logits = tf.nn.softmax(tf.matmul(q_outputs, v_cl_k) + v_cl_b)
             y_batch = tf.reshape(y_batch, [-1])
             loss_value = loss_fn(y_batch, logits)
-        
-        # 6. Υπολογισμός Κλίσεων (Gradients)
+            
+        # 8. Υπολογισμός και Εφαρμογή Κλίσεων (Το v_q_full παραμένει ο στόχος του optimizer)
         trainable_vars = [v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b]
         grads = tape.gradient(loss_value, trainable_vars)
-        
-        # 7. Εφαρμογή Κλίσεων
         optimizer.apply_gradients(zip(grads, trainable_vars))
         
         return loss_value
@@ -292,9 +291,11 @@ class FlowerClient(fl.client.NumPyClient):
             # Χρήση του Persistent Evaluation Pipeline
             for x_batch, y_batch in self.test_dataset:
                 features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
+
+                v_q_list = tf.unstack(v_q)
                 
                 # Executes the quantum circuit using implicitly batched inputs and unbatched parameters.
-                q_outputs_tuple = self.local_qnode(features, v_q)
+                q_outputs_tuple = self.local_qnode(features, v_q_list)
                 q_outputs = tf.cast(tf.stack(q_outputs_tuple, axis=1), tf.float64)
                 
                 logits = tf.matmul(q_outputs, v_cl_k) + v_cl_b

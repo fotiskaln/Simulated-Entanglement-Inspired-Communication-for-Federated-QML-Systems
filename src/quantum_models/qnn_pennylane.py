@@ -16,13 +16,15 @@ def create_qnode():# Ανιχνεύει αν υπάρχει GPU και χρησ�
       print("[!] PennyLane Quantum Device: default.qubit (Fallback)")
     
     @qml.qnode(dev, interface="tf", diff_method="parameter-shift")
-    def _qnode(inputs, weights):
+    def _qnode(inputs, weights_list):
         inputs = tf.cast(inputs, tf.float64)
         qml.AngleEmbedding(inputs, wires=range(n_qubits + 1))
-        custom_layer(weights, n_qubits)
-        return [qml.expval(qml.PauliZ(wires=i)) for i in range(n_qubits)]
         
-    return _qnode
+        # Το weights_list είναι τώρα λίστα. Τα index lookups (π.χ. weights_list[0])
+        # θα επιστρέφουν μεμονωμένους βαθμωτούς tensors.
+        custom_layer(weights_list, n_qubits)
+        
+        return [qml.expval(qml.PauliZ(wires=i)) for i in range(n_qubits)]
 
 def custom_layer(weights, n_qubits):
     index = 0  
