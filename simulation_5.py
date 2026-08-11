@@ -214,12 +214,23 @@ class FlowerClient(fl.client.NumPyClient):
             optimizer = tf.keras.optimizers.SGD(learning_rate=0.05)
             
             batch_size = 32
-            # DRY RUN ΕΝΕΡΓΟΠΟΙΗΜΕΝΟ: .take(64). Αφαιρέστε το για κανονικό training.
-            dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train)).batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
+            # 1. EXTRACT: Δημιουργία των αρχικών slices
+            dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train))
+            
+            # 2. TRANSFORM (Static): Αποθήκευση στη RAM (αξιοποίηση των 46GB)
+            dataset = dataset.cache() 
+            
+            # 3. TRANSFORM (Dynamic): Τέλειο ανακάτεμα χάρη στην άφθονη RAM
+            dataset = dataset.shuffle(buffer_size=len(self.x_train))
+            
+            # 4. LOAD: Ομαδοποίηση και πρόβλεψη τροφοδοσίας
+            dataset = dataset.batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
+
+            STEPS_PER_ROUND = 187
             
             # Iterates through the local dataset to train the active subset of parameters.
             with qml.Tracker() as tracker:
-                for x_batch, y_batch in dataset:
+                for x_batch, y_batch in dataset.take(STEPS_PER_ROUND):
                     self.train_step(x_batch, y_batch, v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b, binary_mask, optimizer)
             
             # Extracts the selectively updated quantum weights to construct the uplink payload.
@@ -482,7 +493,7 @@ if __name__ == "__main__":
         num_clients=NUM_CLIENTS,
         config=fl.server.ServerConfig(num_rounds=args.rounds),
         strategy=strategy,
-        client_resources={"num_cpus": 2.0, "num_gpus": 0.5},
+        client_resources={"num_cpus": 2.0, "num_gpus": 1.0},
         ray_init_args={
             "num_cpus": available_cpus, 
             "num_gpus": 1.0,            
