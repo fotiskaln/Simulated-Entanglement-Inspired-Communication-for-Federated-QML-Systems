@@ -25,7 +25,7 @@ def create_qnode():# Ανιχνεύει αν υπάρχει GPU και χρησ�
         custom_layer(weights_list, n_qubits)
         
         return [qml.expval(qml.PauliZ(wires=i)) for i in range(n_qubits)]
-
+    return _qnode
 def custom_layer(weights, n_qubits):
     index = 0  
 
