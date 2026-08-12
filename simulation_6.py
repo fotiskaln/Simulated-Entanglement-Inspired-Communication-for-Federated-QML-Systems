@@ -295,7 +295,7 @@ class FlowerClient(fl.client.NumPyClient):
                 v_q_list = tf.unstack(v_q)
                 
                 # Executes the quantum circuit using implicitly batched inputs and unbatched parameters.
-                q_outputs_tuple = self.local_qnode(features, v_q_list)
+                q_outputs_tuple = self.local_qnode(features, v_q_)
                 q_outputs = tf.cast(tf.stack(q_outputs_tuple, axis=1), tf.float64)
                 
                 logits = tf.matmul(q_outputs, v_cl_k) + v_cl_b

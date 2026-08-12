@@ -132,6 +132,23 @@ class FlowerClient(fl.client.NumPyClient):
         # Instantiates the QNode strictly once during client initialization to maintain graph stability.
         self.local_qnode = create_qnode()
 
+        # ==========================================
+        # PERSISTENT DATA PIPELINES (RAM CACHED)
+        # ==========================================
+        # Training Pipeline
+        train_batch_size = 32
+        self.train_dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train))
+        self.train_dataset = self.train_dataset.cache() 
+        self.train_dataset = self.train_dataset.shuffle(buffer_size=len(self.x_train))
+        self.train_dataset = self.train_dataset.batch(train_batch_size, drop_remainder=True).repeat().prefetch(tf.data.AUTOTUNE)
+        self.train_iterator = iter(self.train_dataset)
+
+        # Evaluation Pipeline
+        eval_batch_size = 64
+        self.test_dataset = tf.data.Dataset.from_tensor_slices((self.x_test, self.y_test))
+        self.test_dataset = self.test_dataset.cache()
+        self.test_dataset = self.test_dataset.batch(eval_batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
+
     def get_parameters(self, config):
         """
         Returns the current local model weights.
@@ -188,7 +205,8 @@ class FlowerClient(fl.client.NumPyClient):
         """
         try:
             server_round = config.get("server_round", 1)
-            activation_rate = config.get("activation_rate", 0.2) ########################## set activation rate arg or fall bal to 20%
+            activation_rate = config.get("activation_rate", 0.2) 
+            steps_per_round = config.get("local_steps", 50) # Δυναμική λήψη fractional steps
             
             w_fe_k, w_fe_b, w_q, w_cl_k, w_cl_b = parameters
             
@@ -213,24 +231,10 @@ class FlowerClient(fl.client.NumPyClient):
 
             optimizer = tf.keras.optimizers.SGD(learning_rate=0.05)
             
-            batch_size = 32
-            # 1. EXTRACT: Δημιουργία των αρχικών slices
-            dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train))
-            
-            # 2. TRANSFORM (Static): Αποθήκευση στη RAM (αξιοποίηση των 46GB)
-            dataset = dataset.cache() 
-            
-            # 3. TRANSFORM (Dynamic): Τέλειο ανακάτεμα χάρη στην άφθονη RAM
-            dataset = dataset.shuffle(buffer_size=len(self.x_train))
-            
-            # 4. LOAD: Ομαδοποίηση και πρόβλεψη τροφοδοσίας
-            dataset = dataset.batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
-
-            STEPS_PER_ROUND = 187
-            
-            # Iterates through the local dataset to train the active subset of parameters.
+            # Iterates through the persistent local dataset via the iterator
             with qml.Tracker() as tracker:
-                for x_batch, y_batch in dataset.take(STEPS_PER_ROUND):
+                for _ in range(steps_per_round):
+                    x_batch, y_batch = next(self.train_iterator)
                     self.train_step(x_batch, y_batch, v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b, binary_mask, optimizer)
             
             # Extracts the selectively updated quantum weights to construct the uplink payload.
@@ -280,15 +284,13 @@ class FlowerClient(fl.client.NumPyClient):
             v_cl_b = tf.constant(w_cl_b, dtype=tf.float64)
             
             loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
-            batch_size = 64
-            # Enforces drop_remainder=True to maintain consistency with the PennyLane compiled tape dimensions.
-            dataset = tf.data.Dataset.from_tensor_slices((self.x_test, self.y_test)).batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
             
             total_loss = 0.0
             all_pred_probs = []
-            all_true_labels = [] # <-- ΠΡΟΣΘΗΚΗ: Συλλέγουμε τα πραγματικά (κομμένα) labels
+            all_true_labels = [] 
 
-            for x_batch, y_batch in dataset:
+            # Χρήση του Persistent Evaluation Pipeline
+            for x_batch, y_batch in self.test_dataset:
                 features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
                 
                 # Executes the quantum circuit using implicitly batched inputs and unbatched parameters.
@@ -302,12 +304,12 @@ class FlowerClient(fl.client.NumPyClient):
                 total_loss += batch_loss.numpy() * len(x_batch)
                 
                 all_pred_probs.extend(probs.numpy())
-                all_true_labels.extend(y_batch.numpy()) # <-- ΠΡΟΣΘΗΚΗ
+                all_true_labels.extend(y_batch.numpy()) 
                 
             # Μετατροπή σε Numpy Arrays
             y_pred_probs = np.array(all_pred_probs)
             y_pred = np.argmax(y_pred_probs, axis=1)
-            y_true = np.array(all_true_labels) # <-- Χρησιμοποιούμε τα κομμένα labels
+            y_true = np.array(all_true_labels) 
             
             avg_loss = total_loss / len(y_true)
             accuracy = np.mean(y_pred == y_true)
@@ -337,6 +339,7 @@ class FlowerClient(fl.client.NumPyClient):
             print(f"\n[CLIENT {self.cid} CRASH] A critical error occurred during the evaluate operation:")
             traceback.print_exc()
             raise e
+
 # ==========================================
 # 5. CLIENT FACTORY
 # ==========================================
@@ -438,7 +441,6 @@ import os
 import json
 from datetime import datetime
 
-# ---> [ΔΙΟΡΘΩΣΗ: Προσθήκη custom JSON Encoder για την αποφυγή TypeError με τα NumPy types που επιστρέφει το Flower]
 class NumpyEncoder(json.JSONEncoder):
     """ Custom encoder for numpy data types """
     def default(self, obj):
@@ -461,20 +463,22 @@ if __name__ == "__main__":
     parser.add_argument('--clients', type=int, default=10, help='Total number of clients')
     parser.add_argument('--activation_rate', type=float, default=0.2, help='Activation rate for sparse masking')
     parser.add_argument('--rounds', type=int, default=5, help='Number of federated rounds')
+    parser.add_argument('--local_steps', type=int, default=50, help='Fractional steps per round (tau)')
 
-    args, _ = parser.parse_known_args()  ########################################## Added this to ignore preset arguments
+    args, _ = parser.parse_known_args()  
 
     NUM_CLIENTS = args.clients
 
-    def fit_config(server_round: int): #################### Added this to get arg info
+    def fit_config(server_round: int): 
         return {
             "server_round": server_round,
-            "activation_rate": args.activation_rate
+            "activation_rate": args.activation_rate,
+            "local_steps": args.local_steps
         }
 
     strategy = SeedSynchronizedStrategy(
         activation_rate=args.activation_rate,
-        on_fit_config_fn=fit_config, ################## Set this to give arg
+        on_fit_config_fn=fit_config, 
         fraction_fit=1.0,
         fraction_evaluate=1.0,
         min_fit_clients=2,
