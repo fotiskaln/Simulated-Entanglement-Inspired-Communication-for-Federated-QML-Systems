@@ -8,7 +8,7 @@ tf.keras.backend.set_floatx('float64')
 n_qubits = 3
 
 def create_qnode():
-    # Ανιχνεύει αν υπάρχει GPU και χρησιμοποιεί τον επιταχυντή της NVIDIA (cuQuantum)
+    # Detect if GPU else use NVIDIA accelerator (cuQuantum)
     try:
         dev = qml.device("lightning.gpu", wires=n_qubits + 1)
         print("[*] PennyLane Quantum Device: lightning.gpu (T4 Accelerated)")
@@ -16,7 +16,7 @@ def create_qnode():
         dev = qml.device("default.qubit", wires=n_qubits + 1)
         print("[!] PennyLane Quantum Device: default.qubit (Fallback)")
     
-    # ---> Η ΜΟΝΑΔΙΚΗ ΑΛΛΑΓΗ ΕΙΝΑΙ ΕΔΩ: diff_method="adjoint"
+    # adjoint
     @qml.qnode(dev, interface="tf", diff_method="adjoint")
     def _qnode(inputs, weights):
         inputs = tf.cast(inputs, tf.float64)
@@ -91,7 +91,7 @@ def custom_layer(weights, n_qubits):
     return index
 
 # ==========================================
-# ΚΛΑΣΙΚΑ ΥΠΟΣΥΣΤΗΜΑΤΑ (Αποσυνδεδεμένα)
+# Self Build Keras
 # ==========================================
 
 def build_feature_extractor(n_inputs):

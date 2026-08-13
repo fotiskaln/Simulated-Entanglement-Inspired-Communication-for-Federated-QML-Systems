@@ -159,39 +159,39 @@ class FlowerClient(fl.client.NumPyClient):
     @tf.function(autograph=False)
     def train_step(self, x_batch, y_batch, v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b, binary_mask, optimizer):
         """
-        Εκτελεί ένα compiled forward/backward pass.
-        Διασπά τον quantum tensor σε scalars (tf.unstack) για να επιτρέψει στο PennyLane
-        να αγνοήσει φυσικά (hardware level) τα parameter-shifts για τις παγωμένες παραμέτρους.
+        Trains the model for one step.
+        Performs a compiled forward/backward pass.
+        Splits the quantum tensor into scalars (tf.unstack) to allow PennyLane to naturally ignore (hardware level) parameter-shifts for frozen parameters.
         """
         loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
         
         with tf.GradientTape() as tape:
-            # 1. Κλασικό Feature Extraction (Εξαγωγή Χαρακτηριστικών)
+            # 1. Classical Feature Extraction
             features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
             
-            # 2. Διαχωρισμός Ενεργών και Μη-Ενεργών Κβαντικών Παραμέτρων
+            # 2. Splitting Active and Frozen Quantum Parameters
             active_params = v_q_full * binary_mask
             frozen_params = tf.stop_gradient(v_q_full * (1.0 - binary_mask))
             
-            # 3. Ανασύνθεση του tensor (Shape: [32])
+            # 3. Reconstruction of the tensor (Shape: [32])
             v_q_effective = active_params + frozen_params
             
-            # 4. Η ΚΡΙΣΙΜΗ ΑΛΛΑΓΗ: Αποσύνθεση του tensor σε λίστα από 32 βαθμωτούς (scalars)
+            # 4. The Critical Change: Decomposition of the tensor into a list of 32 scalars
             v_q_list = tf.unstack(v_q_effective)
             
-            # 5. Κβαντικό Επίπεδο: Περνάμε τη λίστα αντί για τον ενιαίο tensor
+            # 5. Quantum Level: We pass the list instead of the single tensor
             q_outputs_tuple = self.local_qnode(features, v_q_list)
             
-            # 6. Μορφοποίηση εξόδου κβαντικού κυκλώματος
+            # 6. Formatting of the quantum circuit output
             q_outputs = tf.cast(tf.stack(q_outputs_tuple, axis=1), tf.float64)
             q_outputs = tf.ensure_shape(q_outputs, [None, 3])
             
-            # 7. Κλασική Ταξινόμηση (Classification) και υπολογισμός Loss
+            # 7. Classical Classification (Classification) and Loss Calculation
             logits = tf.nn.softmax(tf.matmul(q_outputs, v_cl_k) + v_cl_b)
             y_batch = tf.reshape(y_batch, [-1])
             loss_value = loss_fn(y_batch, logits)
             
-        # 8. Υπολογισμός και Εφαρμογή Κλίσεων (Το v_q_full παραμένει ο στόχος του optimizer)
+        # 8. Gradient Calculation and Application (The v_q_full remains the optimizer's target)
         trainable_vars = [v_fe_k, v_fe_b, v_q_full, v_cl_k, v_cl_b]
         grads = tape.gradient(loss_value, trainable_vars)
         optimizer.apply_gradients(zip(grads, trainable_vars))
@@ -205,7 +205,7 @@ class FlowerClient(fl.client.NumPyClient):
         try:
             server_round = config.get("server_round", 1)
             activation_rate = config.get("activation_rate", 0.2) 
-            steps_per_round = config.get("local_steps", 50) # Δυναμική λήψη fractional steps
+            steps_per_round = config.get("local_steps", 50)
             
             w_fe_k, w_fe_b, w_q, w_cl_k, w_cl_b = parameters
             
@@ -288,7 +288,7 @@ class FlowerClient(fl.client.NumPyClient):
             all_pred_probs = []
             all_true_labels = [] 
 
-            # Χρήση του Persistent Evaluation Pipeline
+            # Use of the Persistent Evaluation Pipeline
             for x_batch, y_batch in self.test_dataset:
                 features = tf.nn.relu(tf.matmul(x_batch, v_fe_k) + v_fe_b)
 
@@ -307,7 +307,7 @@ class FlowerClient(fl.client.NumPyClient):
                 all_pred_probs.extend(probs.numpy())
                 all_true_labels.extend(y_batch.numpy()) 
                 
-            # Μετατροπή σε Numpy Arrays
+            # Turn into Numpy Arrays
             y_pred_probs = np.array(all_pred_probs)
             y_pred = np.argmax(y_pred_probs, axis=1)
             y_true = np.array(all_true_labels) 
@@ -459,7 +459,7 @@ class NumpyEncoder(json.JSONEncoder):
 # 7. START SIMULATION (Optimized for GPU & Colab)
 # ==========================================
 if __name__ == "__main__":
-    # 1. Setup Argparse για εύκολη εκτέλεση διαφορετικών πειραμάτων
+    # 1. Setup Argparse for easy execution of different experiments
     parser = argparse.ArgumentParser(description='Simulated Entanglement FQML')
     parser.add_argument('--clients', type=int, default=10, help='Total number of clients')
     parser.add_argument('--activation_rate', type=float, default=0.2, help='Activation rate for sparse masking')
@@ -490,7 +490,7 @@ if __name__ == "__main__":
     
     print(f"[*] Starting Flower Simulation (Clients: {NUM_CLIENTS}, Active Params: {args.activation_rate*100}%)")
     
-    # 2. Αφήνουμε το σύστημα να δει πόσα CPU cores έχει το Colab Pro πραγματικά
+    # 2. Let the system see how many CPU cores the Colab Pro has in reality
     available_cpus = multiprocessing.cpu_count()
     
     history = fl.simulation.start_simulation(
@@ -507,29 +507,29 @@ if __name__ == "__main__":
     )
 
 # ==========================================
-# 8. ΑΥΤΟΜΑΤΗ ΑΠΟΘΗΚΕΥΣΗ ΣΤΟ REPOSITORY
+# 8. AUTOMATIC SAVE TO REPOSITORY
 # ==========================================
-    # Εντοπίζει δυναμικά τον φάκελο από τον οποίο τρέχει το script (το root του repo)
+    # Identifies dynamically the folder from which the script is running (the root of the repo)
     BASE_DIR = os.path.dirname(os.path.abspath(__file__)) if '__file__' in globals() else os.getcwd()
     
-    # Δημιουργεί τον φάκελο qintern2026_results μέσα στο repo
+    # Creates the qintern2026_results folder inside the repo
     results_dir = os.path.join(BASE_DIR, "qintern2026_results")
     os.makedirs(results_dir, exist_ok=True)
     
-    # Φτιάχνουμε το όνομα του αρχείου
+    # We create the filename
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"results_clients_{NUM_CLIENTS}_rate_{args.activation_rate}_{timestamp}.json"
     filepath = os.path.join(results_dir, filename)
     
-    # 4. Εξάγουμε τα δεδομένα
+    # 4. Export the data
     results_dict = {
         "losses_distributed": history.losses_distributed,
         "metrics_distributed": history.metrics_distributed,
         "metrics_centralized": history.metrics_centralized
     }
     
-    # 5. Γράφουμε το αρχείο
+    # 5. Write the file
     with open(filepath, 'w') as f:
         json.dump(results_dict, f, indent=4, cls=NumpyEncoder)
         
-    print(f"\n[*] SUCCESS: Τα αποτελέσματα αποθηκεύτηκαν στο: {filepath}")
+    print(f"\n[*] SUCCESS: The results have been saved to: {filepath}")

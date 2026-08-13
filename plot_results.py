@@ -4,18 +4,18 @@ import re
 import matplotlib.pyplot as plt
 
 # ==========================================
-# 1. ΔΥΝΑΜΙΚΑ PATHS
+# 1. Dynamic Paths
 # ==========================================
-# Βρίσκουμε πού βρισκόμαστε (repository root)
+# Repository root
 BASE_DIR = os.path.dirname(os.path.abspath(__file__)) if '__file__' in globals() else os.getcwd()
 
-# Ορίζουμε τους γειτονικούς φακέλους
+# Define the results and plots directories
 RESULTS_DIR = os.path.join(BASE_DIR, "qintern2026_results")
 PLOTS_DIR = os.path.join(BASE_DIR, "qintern2026_plots")
 
 def load_and_parse_results(directory):
     if not os.path.exists(directory):
-        print(f"[!] Ο φάκελος {directory} δεν βρέθηκε. Τρέξε πρώτα το simulation!")
+        print(f"[!] The directory {directory} does not exist. Run the simulation first!")
         return {}
 
     parsed_data = {}
@@ -37,20 +37,20 @@ def load_and_parse_results(directory):
                     if clients not in parsed_data:
                         parsed_data[clients] = {}
                     parsed_data[clients][rate] = data
-                    print(f"[*] Φορτώθηκε: {filename}")
+                    print(f"[*] Loaded: {filename}")
                 except Exception as e:
-                    print(f"[!] Σφάλμα ανάγνωσης {filename}: {e}")
+                    print(f"[!] Error reading {filename}: {e}")
                     
     return parsed_data
 
 # ==========================================
-# 2. PLOTTING & ΑΠΟΘΗΚΕΥΣΗ ΣΤΟΝ ΦΑΚΕΛΟ
+# 2. Plotting and Saving
 # ==========================================
 def plot_metrics_per_client_group(parsed_data):
     if not parsed_data:
         return
 
-    # Δημιουργούμε τον φάκελο των plots αν δεν υπάρχει ήδη
+    # make folders if not exist
     os.makedirs(PLOTS_DIR, exist_ok=True)
     colors = ['#d62728', '#ff7f0e', '#2ca02c', '#1f77b4', '#9467bd']
     
@@ -94,14 +94,14 @@ def plot_metrics_per_client_group(parsed_data):
         
         plt.tight_layout()
         
-        # Αποθήκευση της εικόνας μέσα στο qintern2026_plots
+        # Save in qintern2026_plots
         save_path = os.path.join(PLOTS_DIR, f'plot_{clients}_clients.png')
         plt.savefig(save_path, dpi=300)
-        print(f"[*] Το γράφημα αποθηκεύτηκε επιτυχώς στο: {save_path}")
+        print(f"[*] The plot was saved successfully to: {save_path}")
         
         plt.show()
 
 if __name__ == "__main__":
-    print(f"[*] Έναρξη ανάλυσης δεδομένων από το directory: {RESULTS_DIR}")
+    print(f"[*] Starting data analysis from directory: {RESULTS_DIR}")
     data = load_and_parse_results(RESULTS_DIR)
     plot_metrics_per_client_group(data)

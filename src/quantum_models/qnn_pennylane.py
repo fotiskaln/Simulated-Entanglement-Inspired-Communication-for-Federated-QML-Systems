@@ -7,7 +7,7 @@ tf.keras.backend.set_floatx('float64')
 # Define global quantum configuration
 n_qubits = 3
 
-def create_qnode():# Ανιχνεύει αν υπάρχει GPU και χρησιμοποιεί τον επιταχυντή της NVIDIA (cuQuantum)
+def create_qnode():# Detect if GPU else use NVIDIA accelerator (cuQuantum)
     try:
       dev = qml.device("lightning.gpu", wires=n_qubits + 1)
       print("[*] PennyLane Quantum Device: lightning.gpu (T4 Accelerated)")
@@ -19,9 +19,8 @@ def create_qnode():# Ανιχνεύει αν υπάρχει GPU και χρησ�
     def _qnode(inputs, weights_list):
         inputs = tf.cast(inputs, tf.float64)
         qml.AngleEmbedding(inputs, wires=range(n_qubits + 1))
-        
-        # Το weights_list είναι τώρα λίστα. Τα index lookups (π.χ. weights_list[0])
-        # θα επιστρέφουν μεμονωμένους βαθμωτούς tensors.
+
+        # Weights_list is now a list. Index lookups (e.g., weights_list[0]) will return individual scalar tensors.
         custom_layer(weights_list, n_qubits)
         
         return [qml.expval(qml.PauliZ(wires=i)) for i in range(n_qubits)]
@@ -91,7 +90,7 @@ def custom_layer(weights, n_qubits):
     return index
 
 # ==========================================
-# ΚΛΑΣΙΚΑ ΥΠΟΣΥΣΤΗΜΑΤΑ (Αποσυνδεδεμένα)
+# Self Build Keras
 # ==========================================
 
 def build_feature_extractor(n_inputs):
