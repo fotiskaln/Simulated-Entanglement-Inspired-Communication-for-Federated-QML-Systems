@@ -2,7 +2,7 @@ import pennylane as qml
 import numpy as np
 import tensorflow as tf
 
-tf.keras.backend.set_floatx('float32')
+
 
 # Define global quantum configuration
 n_qubits = 3

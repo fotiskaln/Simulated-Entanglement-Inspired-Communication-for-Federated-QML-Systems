@@ -107,14 +107,14 @@ temp_cl = tf.keras.Sequential([
 
 # Initializes the global weights array. We now have 7 weight tensors instead of 5.
 dummy_weights = [
-    temp_fe_class.layers[0].kernel.numpy().astype(np.float64),  # 0: Classical Path Kernel (784x64)
-    temp_fe_class.layers[0].bias.numpy().astype(np.float64),    # 1: Classical Path Bias (64)
-    temp_fe_quant.layers[0].kernel.numpy().astype(np.float64),  # 2: Quantum Path Kernel (784x4)
-    temp_fe_quant.layers[0].bias.numpy().astype(np.float64),    # 3: Quantum Path Bias (4)
-    np.random.uniform(0, 2 * np.pi, QUANTUM_PARAMS).astype(np.float64), # 4: Quantum Circuit Params (32)
-    temp_cl.layers[0].kernel.numpy().astype(np.float64),        # 5: Classifier Kernel (67x62)
-    temp_cl.layers[0].bias.numpy().astype(np.float64)           # 6: Classifier Bias (62)
-] 
+    temp_fe_class.layers[0].kernel.numpy().astype(np.float32),
+    temp_fe_class.layers[0].bias.numpy().astype(np.float32),
+    temp_fe_quant.layers[0].kernel.numpy().astype(np.float32),
+    temp_fe_quant.layers[0].bias.numpy().astype(np.float32),
+    np.random.uniform(0, 2 * np.pi, QUANTUM_PARAMS).astype(np.float32),
+    temp_cl.layers[0].kernel.numpy().astype(np.float32),
+    temp_cl.layers[0].bias.numpy().astype(np.float32)
+]
 
 print(f"[*] Server init: Parallel Hybrid Concatenation Model.")
 print(f"[*] Classical Features: {CLASSICAL_FEATURES_DIM} | Quantum Features: {QUANTUM_OUTPUT_DIM} | Total Classifier Input: {CONCATENATED_DIM}")
@@ -238,7 +238,7 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
         agg_fe_c_b = np.zeros_like(self.global_weights[1])
         agg_fe_q_k = np.zeros_like(self.global_weights[2])
         agg_fe_q_b = np.zeros_like(self.global_weights[3])
-        agg_q_sparse = np.zeros(len(selected_indices), dtype=np.float64) # Index 4
+        agg_q_sparse = np.zeros(len(selected_indices), dtype=np.float32) # Index 4
         agg_cl_k = np.zeros_like(self.global_weights[5])
         agg_cl_b = np.zeros_like(self.global_weights[6])
 
@@ -330,12 +330,12 @@ if __name__ == "__main__":
         num_clients=NUM_CLIENTS,
         config=fl.server.ServerConfig(num_rounds=args.rounds),
         strategy=strategy,
-        client_resources={"num_cpus": 2.0, "num_gpus": 1.0},
+        client_resources={"num_cpus": 2.0, "num_gpus": 0.0},
         ray_init_args={
-            "num_cpus": available_cpus, 
-            "num_gpus": 1.0,            
+            "num_cpus": available_cpus,
+            "num_gpus": 0.0,            
             "_node_ip_address": "127.0.0.1"
-        }
+          }
     )
 
 # ==========================================
