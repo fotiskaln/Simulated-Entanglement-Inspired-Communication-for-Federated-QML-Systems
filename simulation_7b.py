@@ -6,6 +6,11 @@ import logging
 import warnings
 import multiprocessing
 
+os.environ['CUDA_VISIBLE_DEVICES'] = '-1' 
+
+# Prevent PennyLane/OpenMP from spawning background threads inside Ray workers
+os.environ['OMP_NUM_THREADS'] = '1'
+
 # Suppresses TensorFlow C++ backend diagnostic messages.
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2' 
 
@@ -21,25 +26,12 @@ except ImportError:
 import numpy as np
 import tensorflow as tf
 
-# Allows PennyLane to unstack TensorFlow tensors correctly.
-import autoray
-autoray.autoray._FUNCS[('tensorflow', 'unstack')] = tf.unstack
-
-# Configures dynamic GPU memory growth to prevent Ray out-of-memory errors on T4 GPUs.
-gpus = tf.config.list_physical_devices('GPU')
-if gpus:
-    try:
-        for gpu in gpus:
-            tf.config.experimental.set_memory_growth(gpu, True)
-        print(f"[*] Detected GPU: {gpus[0].name}. Dynamic Memory Growth Enabled.")
-    except RuntimeError as e:
-        print(e)
-else:
-    print("[!] No GPU detected. Running on CPU.")
-
-# Restricts TensorFlow inter/intra operation threads to prevent CPU contention.
+# Restricts TensorFlow inter/intra operation threads to prevent CPU contention
+# during massive Ray multiprocessing simulations.
 tf.config.threading.set_inter_op_parallelism_threads(1)
 tf.config.threading.set_intra_op_parallelism_threads(1)
+
+print("[*] Hardware configured: GPU disabled. Threading locked to 1 CPU core per worker.")
 
 # Filters out expected complex128 typecasting warnings from PennyLane execution.
 warnings.filterwarnings("ignore", message=".*complex128.*")
@@ -161,6 +153,9 @@ class FlowerClient(fl.client.NumPyClient):
         
         self.local_qnode = create_qnode()
 
+        # FIX 1: Initialize Adam here so momentum buffers survive across federated rounds
+        self.optimizer = tf.keras.optimizers.Adam(learning_rate=0.001)
+
         # ==========================================
         # PERSISTENT DATA PIPELINES
         # ==========================================
@@ -174,7 +169,6 @@ class FlowerClient(fl.client.NumPyClient):
         eval_batch_size = 64
         self.test_dataset = tf.data.Dataset.from_tensor_slices((self.x_test, self.y_test))
         self.test_dataset = self.test_dataset.cache()
-        # MENTOR FIX 1: drop_remainder=False for statistically valid evaluation!
         self.test_dataset = self.test_dataset.batch(eval_batch_size, drop_remainder=False).prefetch(tf.data.AUTOTUNE)
 
     def get_parameters(self, config):
@@ -198,13 +192,12 @@ class FlowerClient(fl.client.NumPyClient):
             frozen_params = tf.stop_gradient(v_q_full * (1.0 - binary_mask))
             v_q_effective = active_params + frozen_params
             
-            # Unstack for PennyLane compatibility
-            v_q_list = tf.unstack(v_q_effective)
+            # FIX 2: Unstack removed. Pass the 1D tensor v_q_effective directly to PennyLane.
             
             # 3. Quantum Circuit Execution
-            q_outputs_tuple = self.local_qnode(quantum_inputs, v_q_list) 
+            q_outputs_tuple = self.local_qnode(quantum_inputs, v_q_effective) 
             q_outputs = tf.cast(tf.stack(q_outputs_tuple, axis=1), tf.float64)
-            q_outputs = tf.ensure_shape(q_outputs, [None, QUANTUM_OUTPUT_DIM]) # Make sure QUANTUM_OUTPUT_DIM is 3
+            q_outputs = tf.ensure_shape(q_outputs, [None, QUANTUM_OUTPUT_DIM])
             
             # 4. Concatenation (Merge classical and quantum features)
             merged_features = tf.concat([classical_features, q_outputs], axis=1)
@@ -223,9 +216,13 @@ class FlowerClient(fl.client.NumPyClient):
             
             proximal_term = 0.0
             if mu > 0.0:
-                # Calculate L2 distance between local trainable vars and frozen global vars
-                for local_var, global_var in zip(trainable_vars, global_vars):
-                    proximal_term += tf.reduce_sum(tf.square(local_var - global_var))
+                # FIX 3: Apply standard L2 distance to classical trainable variables (Indices 0, 1, 2, 3, 5, 6)
+                for i in [0, 1, 2, 3, 5, 6]:
+                    proximal_term += tf.reduce_sum(tf.square(trainable_vars[i] - global_vars[i]))
+                
+                # Apply MASKED L2 distance to quantum parameters (Index 4) to stop drift on frozen weights
+                q_diff = trainable_vars[4] - global_vars[4]
+                proximal_term += tf.reduce_sum(tf.square(q_diff * binary_mask))
             
             # Total loss = CrossEntropy + (mu / 2) * ||w_local - w_global||^2
             total_loss = classification_loss + (mu / 2.0) * proximal_term
@@ -243,7 +240,6 @@ class FlowerClient(fl.client.NumPyClient):
             server_round = config.get("server_round", 1)
             activation_rate = config.get("activation_rate", 1.0) 
             steps_per_round = config.get("local_steps", 100) 
-            # NEW: Get the FedProx proximal weight (mu) from server config, default to 0.0 (FedAvg behavior)
             mu = config.get("mu", 0.0) 
 
             # Unpacking all 7 variables
@@ -264,7 +260,7 @@ class FlowerClient(fl.client.NumPyClient):
             v_cl_b = tf.Variable(w_cl_b, dtype=tf.float64)
             v_q_full = tf.Variable(w_q, dtype=tf.float64)
             
-            # NEW: Store global weights as constants for FedProx penalty calculation
+            # Store global weights as constants for FedProx penalty calculation
             global_vars = [
                 tf.constant(w_fe_c_k, dtype=tf.float64),
                 tf.constant(w_fe_c_b, dtype=tf.float64),
@@ -279,8 +275,7 @@ class FlowerClient(fl.client.NumPyClient):
             mask_array[selected_indices] = 1.0
             binary_mask = tf.constant(mask_array, dtype=tf.float64)
 
-            # Replaced SGD with Adam for baseline testing
-            optimizer = tf.keras.optimizers.Adam(learning_rate=0.001)
+            # Local optimizer initialization removed. Using self.optimizer instead.
             
             with qml.Tracker() as tracker:
                 for _ in range(steps_per_round):
@@ -289,8 +284,8 @@ class FlowerClient(fl.client.NumPyClient):
                         x_batch, y_batch, 
                         v_fe_c_k, v_fe_c_b, v_fe_q_k, v_fe_q_b, 
                         v_q_full, v_cl_k, v_cl_b, 
-                        binary_mask, optimizer,
-                        global_vars, mu  # NEW: Pass FedProx arguments to train_step
+                        binary_mask, self.optimizer, # FIX 4: Pass persistent optimizer
+                        global_vars, mu
                     )
             
             # Payload construction with the dynamically updated active quantum weights
@@ -337,8 +332,7 @@ class FlowerClient(fl.client.NumPyClient):
             v_cl_k = tf.constant(w_cl_k, dtype=tf.float64)
             v_cl_b = tf.constant(w_cl_b, dtype=tf.float64)
             
-            # Unstack for evaluate compatibility
-            v_q_list = tf.unstack(v_q)
+            # FIX 5: Unstack removed for evaluate compatibility too.
             
             loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
             total_loss = 0.0
@@ -349,8 +343,8 @@ class FlowerClient(fl.client.NumPyClient):
                 classical_features = tf.nn.relu(tf.matmul(x_batch, v_fe_c_k) + v_fe_c_b)
                 quantum_inputs = tf.nn.relu(tf.matmul(x_batch, v_fe_q_k) + v_fe_q_b)
                 
-                # Execute QNode with unstacked parameter list
-                q_outputs_tuple = self.local_qnode(quantum_inputs, v_q_list)
+                # Execute QNode directly with 1D tensor v_q
+                q_outputs_tuple = self.local_qnode(quantum_inputs, v_q)
                 q_outputs = tf.cast(tf.stack(q_outputs_tuple, axis=1), tf.float64)
                 
                 # Concatenate features
