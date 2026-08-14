@@ -147,7 +147,7 @@ class FlowerClient(fl.client.NumPyClient):
         eval_batch_size = 64
         self.test_dataset = tf.data.Dataset.from_tensor_slices((self.x_test, self.y_test))
         self.test_dataset = self.test_dataset.cache()
-        self.test_dataset = self.test_dataset.batch(eval_batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
+        self.test_dataset = self.test_dataset.batch(eval_batch_size, drop_remainder=False).prefetch(tf.data.AUTOTUNE)
 
     def get_parameters(self, config):
         """
