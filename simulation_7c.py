@@ -10,6 +10,8 @@ os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
 
 # Prevent PennyLane/OpenMP from spawning background threads inside Ray workers
 os.environ['OMP_NUM_THREADS'] = '1'
+os.environ['OPENBLAS_NUM_THREADS'] = '1'
+os.environ['MKL_NUM_THREADS'] = '1'
 
 # Suppresses TensorFlow C++ backend diagnostic messages.
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
@@ -33,11 +35,11 @@ tf.config.threading.set_intra_op_parallelism_threads(1)
 
 print("[*] Hardware configured: GPU disabled. Threading locked to 1 CPU core per worker.")
 
-# Filters out expected complex64 typecasting warnings from PennyLane execution.
-warnings.filterwarnings("ignore", message=".*complex64.*")
+# Filters out expected complex warnings from PennyLane execution.
+warnings.filterwarnings("ignore", message=".*complex.*")
 class ComplexWarningFilter(logging.Filter):
     def filter(self, record):
-        return 'complex64 to an incompatible dtype float32' not in record.getMessage()
+        return 'complex' not in record.getMessage()
 
 logger = tf.get_logger()
 logger.setLevel(logging.ERROR)
@@ -54,8 +56,6 @@ from flwr_datasets import FederatedDataset
 
 from src.federated.new_shared_seed import generate_sparse_mask
 from src.quantum_models.qnn_7c import create_qnode
-# We remove build_feature_extractor and build_classifier imports because
-# we will construct the parallel classical paths natively here for clarity.
 
 # ==========================================
 # 2. DATA LOAD & ARCHITECTURE CONSTANTS
@@ -66,13 +66,9 @@ NUM_CLASSES = 62
 QUANTUM_PARAMS = 32
 
 # --- NEW HYBRID ARCHITECTURE DIMS ---
-# The large classical feature vector that bypasses the quantum bottleneck
 CLASSICAL_FEATURES_DIM = 64  
-# The small feature vector that acts as input for the Quantum Circuit (depends on n_qubits)
 QUANTUM_INPUT_DIM = 4  
-# The output size of the Quantum Circuit (3 expectation values)
 QUANTUM_OUTPUT_DIM = 3  
-# The concatenated final representation that goes into the Classifier
 CONCATENATED_DIM = CLASSICAL_FEATURES_DIM + QUANTUM_OUTPUT_DIM  # 64 + 3 = 67
 
 print("[*] Downloading/Loading FEMNIST via flwr_datasets...")
@@ -80,45 +76,35 @@ fds = FederatedDataset(dataset="flwrlabs/femnist", partitioners={"train": NUM_CL
 
 # ---------------------------------------------------------
 # MENTOR FIX: Parallel Hybrid Architecture Initialization
-# We manually instantiate the dense layers to extract weights
-# for the dual-path architecture.
 # ---------------------------------------------------------
 
-# 1. Wide Classical Path (Bypasses Quantum Circuit)
 temp_fe_class = tf.keras.Sequential([
     tf.keras.layers.Dense(CLASSICAL_FEATURES_DIM, activation=tf.nn.relu, input_shape=(N_FEATURES,))
 ])
-# 2. Narrow Quantum Input Path (Feeds the Quantum Circuit)
 temp_fe_quant = tf.keras.Sequential([
     tf.keras.layers.Dense(QUANTUM_INPUT_DIM, activation=tf.nn.relu, input_shape=(N_FEATURES,))
 ])
-# 3. Final Classifier (Takes the concatenated 67-dimensional vector)
 temp_cl = tf.keras.Sequential([
     tf.keras.layers.Dense(NUM_CLASSES, activation=tf.nn.softmax, input_shape=(CONCATENATED_DIM,))
 ])
 
-# Initializes the global weights array. We now have 7 weight tensors instead of 5.
 dummy_weights = [
-    temp_fe_class.layers[0].kernel.numpy().astype(np.float32),  # 0: Classical Path Kernel (784x64)
-    temp_fe_class.layers[0].bias.numpy().astype(np.float32),    # 1: Classical Path Bias (64)
-    temp_fe_quant.layers[0].kernel.numpy().astype(np.float32),  # 2: Quantum Path Kernel (784x4)
-    temp_fe_quant.layers[0].bias.numpy().astype(np.float32),    # 3: Quantum Path Bias (4)
-    np.random.uniform(0, 2 * np.pi, QUANTUM_PARAMS).astype(np.float32), # 4: Quantum Circuit Params (32)
-    temp_cl.layers[0].kernel.numpy().astype(np.float32),        # 5: Classifier Kernel (67x62)
-    temp_cl.layers[0].bias.numpy().astype(np.float32)           # 6: Classifier Bias (62)
+    temp_fe_class.layers[0].kernel.numpy().astype(np.float32),  
+    temp_fe_class.layers[0].bias.numpy().astype(np.float32),    
+    temp_fe_quant.layers[0].kernel.numpy().astype(np.float32),  
+    temp_fe_quant.layers[0].bias.numpy().astype(np.float32),    
+    np.random.uniform(0, 2 * np.pi, QUANTUM_PARAMS).astype(np.float32), 
+    temp_cl.layers[0].kernel.numpy().astype(np.float32),        
+    temp_cl.layers[0].bias.numpy().astype(np.float32)           
 ]
 
 print(f"[*] Server init: Parallel Hybrid Concatenation Model.")
 print(f"[*] Classical Features: {CLASSICAL_FEATURES_DIM} | Quantum Features: {QUANTUM_OUTPUT_DIM} | Total Classifier Input: {CONCATENATED_DIM}")
 
-
 # ==========================================
 # 3. METRICS AGGREGATION FUNCTION (SERVER)
 # ==========================================
 def aggregate_metrics(metrics):
-    """
-    Aggregates validation metrics received from federated clients using a weighted average based on sample size.
-    """
     if not metrics:
         return {}
     
@@ -135,14 +121,10 @@ def aggregate_metrics(metrics):
         
     return agg_metrics
 
-
 # ==========================================
 # 4. FLOWER CLIENT
 # ==========================================
 class FlowerClient(fl.client.NumPyClient):
-    """
-    Implements a stateless federated client optimized for parallel hybrid quantum-classical execution.
-    """
     def __init__(self, cid, x_train, y_train, x_test, y_test):
         self.cid = cid
         self.x_train = x_train
@@ -152,13 +134,9 @@ class FlowerClient(fl.client.NumPyClient):
         self.current_weights = [np.copy(w) for w in dummy_weights]
         
         self.local_qnode = create_qnode()
-
-        # FIX 1: Initialize Adam here so momentum buffers survive across federated rounds
         self.optimizer = tf.keras.optimizers.Adam(learning_rate=0.001)
 
-        # ==========================================
         # PERSISTENT DATA PIPELINES
-        # ==========================================
         train_batch_size = 32
         self.train_dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train))
         self.train_dataset = self.train_dataset.cache()
@@ -176,10 +154,6 @@ class FlowerClient(fl.client.NumPyClient):
 
     @tf.function(autograph=False)
     def train_step(self, x_batch, y_batch, v_fe_c_k, v_fe_c_b, v_fe_q_k, v_fe_q_b, v_q_full, v_cl_k, v_cl_b, binary_mask, optimizer, global_vars, mu):
-        """
-        Executes a single training step using the Parallel Hybrid Concatenation architecture.
-        Includes FedProx proximal term for Non-IID data stabilization.
-        """
         loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
         
         with tf.GradientTape() as tape:
@@ -187,47 +161,48 @@ class FlowerClient(fl.client.NumPyClient):
             classical_features = tf.nn.relu(tf.matmul(x_batch, v_fe_c_k) + v_fe_c_b)
             quantum_inputs = tf.nn.relu(tf.matmul(x_batch, v_fe_q_k) + v_fe_q_b)
             
-            # 2. Quantum Sparsity Masking (Simulated Entanglement)
+            # 2. Quantum Sparsity Masking
             active_params = v_q_full * binary_mask
             frozen_params = tf.stop_gradient(v_q_full * (1.0 - binary_mask))
             v_q_effective = active_params + frozen_params
             
-            # FIX 2: Unstack removed. Pass the 1D tensor v_q_effective directly to PennyLane.
-            
+            # --- PRECISION BRIDGE (START) ---
             # 3. Quantum Circuit Execution
-            q_outputs_tuple = self.local_qnode(quantum_inputs, v_q_effective)
-            q_outputs = tf.cast(tf.stack(q_outputs_tuple, axis=1), tf.float32)
-            q_outputs = tf.ensure_shape(q_outputs, [None, QUANTUM_OUTPUT_DIM])
+            quantum_inputs_64 = tf.cast(quantum_inputs, tf.float64)
+            v_q_effective_64 = tf.cast(v_q_effective, tf.float64)
             
-            # 4. Concatenation (Merge classical and quantum features)
+            q_outputs_tuple = self.local_qnode(quantum_inputs_64, v_q_effective_64)
+            q_outputs_64 = tf.stack(q_outputs_tuple, axis=1)
+            
+            q_outputs = tf.cast(q_outputs_64, tf.float32)
+            q_outputs = tf.ensure_shape(q_outputs, [None, QUANTUM_OUTPUT_DIM])
+            # --- PRECISION BRIDGE (END) ---
+            
+            # 4. Concatenation 
             merged_features = tf.concat([classical_features, q_outputs], axis=1)
             
             # 5. Final Classification
             logits = tf.nn.softmax(tf.matmul(merged_features, v_cl_k) + v_cl_b)
             y_batch = tf.reshape(y_batch, [-1])
             
-            # Standard Classification Loss
             classification_loss = loss_fn(y_batch, logits)
         
-            # -----------------------------------------------------
             # 6. FEDPROX: PROXIMAL TERM CALCULATION
-            # -----------------------------------------------------
             trainable_vars = [v_fe_c_k, v_fe_c_b, v_fe_q_k, v_fe_q_b, v_q_full, v_cl_k, v_cl_b]
             
-            proximal_term = 0.0
+            proximal_term = tf.constant(0.0, dtype=tf.float32)
+            mu_tensor = tf.constant(mu, dtype=tf.float32)
+            
             if mu > 0.0:
-                # FIX 3: Apply standard L2 distance to classical trainable variables (Indices 0, 1, 2, 3, 5, 6)
                 for i in [0, 1, 2, 3, 5, 6]:
                     proximal_term += tf.reduce_sum(tf.square(trainable_vars[i] - global_vars[i]))
                 
-                # Apply MASKED L2 distance to quantum parameters (Index 4) to stop drift on frozen weights
                 q_diff = trainable_vars[4] - global_vars[4]
                 proximal_term += tf.reduce_sum(tf.square(q_diff * binary_mask))
             
-            # Total loss = CrossEntropy + (mu / 2) * ||w_local - w_global||^2
-            total_loss = classification_loss + (mu / 2.0) * proximal_term
+            total_loss = classification_loss + (mu_tensor / 2.0) * proximal_term
         
-        # 7. Gradient Calculation using TOTAL LOSS
+        # 7. Gradient Calculation
         grads = tape.gradient(total_loss, trainable_vars)
         
         # 8. Apply Gradients
@@ -242,7 +217,6 @@ class FlowerClient(fl.client.NumPyClient):
             steps_per_round = config.get("local_steps", 100)
             mu = config.get("mu", 0.0)
 
-            # Unpacking all 7 variables
             w_fe_c_k, w_fe_c_b, w_fe_q_k, w_fe_q_b, w_q, w_cl_k, w_cl_b = parameters
             
             mask, selected_indices = generate_sparse_mask(
@@ -251,7 +225,6 @@ class FlowerClient(fl.client.NumPyClient):
                 activation_rate=activation_rate
             )
             
-            # Constructing local trainable TensorFlow variables
             v_fe_c_k = tf.Variable(w_fe_c_k, dtype=tf.float32)
             v_fe_c_b = tf.Variable(w_fe_c_b, dtype=tf.float32)
             v_fe_q_k = tf.Variable(w_fe_q_k, dtype=tf.float32)
@@ -260,7 +233,6 @@ class FlowerClient(fl.client.NumPyClient):
             v_cl_b = tf.Variable(w_cl_b, dtype=tf.float32)
             v_q_full = tf.Variable(w_q, dtype=tf.float32)
             
-            # Store global weights as constants for FedProx penalty calculation
             global_vars = [
                 tf.constant(w_fe_c_k, dtype=tf.float32),
                 tf.constant(w_fe_c_b, dtype=tf.float32),
@@ -274,8 +246,6 @@ class FlowerClient(fl.client.NumPyClient):
             mask_array = np.zeros(QUANTUM_PARAMS, dtype=np.float32)
             mask_array[selected_indices] = 1.0
             binary_mask = tf.constant(mask_array, dtype=tf.float32)
-
-            # Local optimizer initialization removed. Using self.optimizer instead.
             
             with qml.Tracker() as tracker:
                 for _ in range(steps_per_round):
@@ -284,11 +254,10 @@ class FlowerClient(fl.client.NumPyClient):
                         x_batch, y_batch,
                         v_fe_c_k, v_fe_c_b, v_fe_q_k, v_fe_q_b,
                         v_q_full, v_cl_k, v_cl_b,
-                        binary_mask, self.optimizer, # FIX 4: Pass persistent optimizer
+                        binary_mask, self.optimizer, 
                         global_vars, mu
                     )
             
-            # Payload construction with the dynamically updated active quantum weights
             updated_full_q = v_q_full.numpy()
             updated_active_q = updated_full_q[selected_indices]
             
@@ -308,7 +277,7 @@ class FlowerClient(fl.client.NumPyClient):
 
             executions = tracker.totals.get('executions', 0)
             total_params_sent = sum(w.size for w in payload_to_send)
-            payload_kb = (total_params_sent * 4) / 1024 # 4 bytes per float32 parameter
+            payload_kb = (total_params_sent * 4) / 1024 
             print(f"[Client {self.cid}] Uplink: {payload_kb:.2f} KB | Active Rate: {activation_rate*100}% | Execs: {executions}")
 
             return payload_to_send, len(self.x_train), {"executions": float(executions)}
@@ -321,7 +290,6 @@ class FlowerClient(fl.client.NumPyClient):
 
     def evaluate(self, parameters, config):
         try:
-            # Unpack 7 parameters
             w_fe_c_k, w_fe_c_b, w_fe_q_k, w_fe_q_b, w_q, w_cl_k, w_cl_b = parameters
             
             v_fe_c_k = tf.constant(w_fe_c_k, dtype=tf.float32)
@@ -332,22 +300,24 @@ class FlowerClient(fl.client.NumPyClient):
             v_cl_k = tf.constant(w_cl_k, dtype=tf.float32)
             v_cl_b = tf.constant(w_cl_b, dtype=tf.float32)
             
-            # FIX 5: Unstack removed for evaluate compatibility too.
-            
             loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
             total_loss = 0.0
             all_pred_probs, all_true_labels = [], []
 
             for x_batch, y_batch in self.test_dataset:
-                # Parallel Forward Pass
                 classical_features = tf.nn.relu(tf.matmul(x_batch, v_fe_c_k) + v_fe_c_b)
                 quantum_inputs = tf.nn.relu(tf.matmul(x_batch, v_fe_q_k) + v_fe_q_b)
                 
-                # Execute QNode directly with 1D tensor v_q
-                q_outputs_tuple = self.local_qnode(quantum_inputs, v_q)
-                q_outputs = tf.cast(tf.stack(q_outputs_tuple, axis=1), tf.float32)
+                # --- PRECISION BRIDGE (START) ---
+                quantum_inputs_64 = tf.cast(quantum_inputs, tf.float64)
+                v_q_64 = tf.cast(v_q, tf.float64)
                 
-                # Concatenate features
+                q_outputs_tuple = self.local_qnode(quantum_inputs_64, v_q_64)
+                q_outputs_64 = tf.stack(q_outputs_tuple, axis=1)
+                
+                q_outputs = tf.cast(q_outputs_64, tf.float32)
+                # --- PRECISION BRIDGE (END) ---
+                
                 merged_features = tf.concat([classical_features, q_outputs], axis=1)
                 
                 logits = tf.matmul(merged_features, v_cl_k) + v_cl_b
@@ -393,7 +363,7 @@ class FlowerClient(fl.client.NumPyClient):
             raise e
 
 # ==========================================
-# 5. CLIENT FACTORY (Unchanged)
+# 5. CLIENT FACTORY
 # ==========================================
 CLIENT_DATA_CACHE = {}
 
@@ -443,12 +413,11 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
 
         total_examples = sum([fit_res.num_examples for _, fit_res in results])
         
-        # Initialize zero matrices for all 7 layers
         agg_fe_c_k = np.zeros_like(self.global_weights[0])
         agg_fe_c_b = np.zeros_like(self.global_weights[1])
         agg_fe_q_k = np.zeros_like(self.global_weights[2])
         agg_fe_q_b = np.zeros_like(self.global_weights[3])
-        agg_q_sparse = np.zeros(len(selected_indices), dtype=np.float32) # Index 4
+        agg_q_sparse = np.zeros(len(selected_indices), dtype=np.float32) 
         agg_cl_k = np.zeros_like(self.global_weights[5])
         agg_cl_b = np.zeros_like(self.global_weights[6])
 
@@ -460,22 +429,19 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
             agg_fe_c_b += client_arrays[1] * weight
             agg_fe_q_k += client_arrays[2] * weight
             agg_fe_q_b += client_arrays[3] * weight
-            agg_q_sparse += client_arrays[4] * weight  # The sparse quantum updates
+            agg_q_sparse += client_arrays[4] * weight  
             agg_cl_k += client_arrays[5] * weight
             agg_cl_b += client_arrays[6] * weight
 
-        # Apply aggregated results to global weights
         self.global_weights[0] = agg_fe_c_k
         self.global_weights[1] = agg_fe_c_b
         self.global_weights[2] = agg_fe_q_k
         self.global_weights[3] = agg_fe_q_b
-        self.global_weights[4][selected_indices] = agg_q_sparse # Stitched directly based on shared mask
+        self.global_weights[4][selected_indices] = agg_q_sparse 
         self.global_weights[5] = agg_cl_k
         self.global_weights[6] = agg_cl_b
         
         return fl.common.ndarrays_to_parameters(self.global_weights), {}
-
-
 
 import argparse
 import multiprocessing
@@ -502,9 +468,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Simulated Entanglement FQML')
     parser.add_argument('--clients', type=int, default=10, help='Total number of clients')
     
-    # MENTOR FIX: We start with 1.0 (100%) activation rate to get a solid baseline > 80% accuracy!
     parser.add_argument('--activation_rate', type=float, default=1.0, help='Activation rate for sparse masking')
-    # MENTOR FIX: Increased rounds and local steps for better FEMNIST convergence
     parser.add_argument('--rounds', type=int, default=30, help='Number of federated rounds')
     parser.add_argument('--local_steps', type=int, default=100, help='Fractional steps per round (tau)')
 
@@ -517,7 +481,7 @@ if __name__ == "__main__":
             "server_round": server_round,
             "activation_rate": args.activation_rate,
             "local_steps": args.local_steps,
-            "mu": 0.1  # <-- NEW: Ορίζουμε το Proximal term factor (FedProx)
+            "mu": 0.1  
         }
 
     strategy = SeedSynchronizedStrategy(
