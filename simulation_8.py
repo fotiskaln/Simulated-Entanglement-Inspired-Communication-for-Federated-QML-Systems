@@ -53,7 +53,7 @@ from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_sco
 from flwr_datasets import FederatedDataset
 
 from src.federated.new_shared_seed import generate_sparse_mask
-from src.quantum_models.qnn_7b import create_qnode
+from src.quantum_models.qnn_8 import create_qnode
 
 # ==========================================
 # 2. DATA LOAD & ARCHITECTURE CONSTANTS
