@@ -540,7 +540,14 @@ def make_client_fn(cfg):
             perm = rng.permutation(len(X))
             X, y = X[perm], y[perm]
             s = int(len(X) * 0.8)
-            CLIENT_DATA_CACHE[cid] = (X[:s], y[:s], X[s:], y[s:])
+            xtr_, ytr_, xte_, yte_ = X[:s], y[:s], X[s:], y[s:]
+            # [FIX-15] Wall-clock is set by local_steps, not by dataset size.
+            # Capping the local training set converts the same compute budget
+            # into more epochs per client. Test split is left untouched.
+            cap = int(cfg.get("max_train_samples", 0) or 0)
+            if cap > 0 and len(xtr_) > cap:
+                xtr_, ytr_ = xtr_[:cap], ytr_[:cap]
+            CLIENT_DATA_CACHE[cid] = (xtr_, ytr_, xte_, yte_)
         xtr, ytr, xte, yte = CLIENT_DATA_CACHE[cid]
         return FlowerClient(cid, xtr, ytr, xte, yte, cfg).to_client()
     return client_fn
@@ -642,6 +649,9 @@ if __name__ == "__main__":
     ap.add_argument("--partitioning", choices=["dirichlet", "natural", "iid"],
                     default="dirichlet")
     ap.add_argument("--alpha", type=float, default=0.3)
+    ap.add_argument("--max_train_samples", type=int, default=0,
+                    help="Cap local training samples per client (0 = no cap). "
+                         "Does not change wall-clock; increases epochs/round.")
     ap.add_argument("--cpus_per_client", type=float, default=1.0)
     ap.add_argument("--tag", type=str, default="")
     ap.add_argument("--profile", action="store_true",
@@ -650,7 +660,8 @@ if __name__ == "__main__":
  
     cfg = {"num_clients": args.clients, "activation_rate": args.activation_rate,
            "batch_size": args.batch_size, "lr": args.lr,
-           "partitioning": args.partitioning, "alpha": args.alpha}
+           "partitioning": args.partitioning, "alpha": args.alpha,
+           "max_train_samples": args.max_train_samples}
     k_active = max(1, int(round(len(LIVE_PARAMS) * args.activation_rate)))
  
     rng = np.random.default_rng(0)
@@ -671,7 +682,8 @@ if __name__ == "__main__":
     BASE = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     run_name = f"c{args.clients}_r{args.rounds}_t{args.local_steps}_" \
-               f"ar{args.activation_rate}_{args.partitioning}{args.tag}_{stamp}"
+               f"ar{args.activation_rate}_{args.partitioning}" \
+               f"_n{args.max_train_samples or 'full'}{args.tag}_{stamp}"
     results_dir = os.path.join(BASE, "qintern2026_results", run_name)
     os.makedirs(results_dir, exist_ok=True)
     with open(os.path.join(results_dir, "config.json"), "w") as f:
@@ -687,7 +699,7 @@ if __name__ == "__main__":
         class _Ctx:
             node_config = {"partition-id": 0}
         cfn = make_client_fn(cfg)
-        c = cfn(_Ctx()).numpy_client
+        c = cfn(_Ctx())._numpy_client
         t0 = time.time()
         c.fit(init_weights, {"server_round": 1,
                              "activation_rate": args.activation_rate,
