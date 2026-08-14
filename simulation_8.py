@@ -198,7 +198,12 @@ class FlowerClient(fl.client.NumPyClient):
                 q_diff = trainable_vars[4] - global_vars[4]
                 proximal_term += tf.reduce_sum(tf.square(q_diff * binary_mask))
             
-            total_loss = classification_loss + (mu / 2.0) * proximal_term
+            # [BULLETPROOF CASTING FIX]
+            safe_classification_loss = tf.cast(classification_loss, tf.float32)
+            safe_proximal_term = tf.cast(proximal_term, tf.float32)
+            safe_mu = tf.cast(mu / 2.0, tf.float32)
+            
+            total_loss = safe_classification_loss + safe_mu * safe_proximal_term
         
         # 7. Gradient Calculation
         grads = tape.gradient(total_loss, trainable_vars)
