@@ -27,7 +27,6 @@ except ImportError:
 import numpy as np
 import tensorflow as tf
 
-# Restricts TensorFlow inter/intra operation threads to prevent CPU contention
 tf.config.threading.set_inter_op_parallelism_threads(1)
 tf.config.threading.set_intra_op_parallelism_threads(1)
 
@@ -42,8 +41,9 @@ logger = tf.get_logger()
 logger.setLevel(logging.ERROR)
 logger.addFilter(ComplexWarningFilter())
 
-# Enforces float32 precision globally
-tf.keras.backend.set_floatx('float32')
+# --- PRECISION DECOUPLING ---
+# Global computation is set to 64-bit to satisfy PennyLane's parameter-shift rule
+tf.keras.backend.set_floatx('float64')
 
 import flwr as fl
 from flwr.common import Context
@@ -80,6 +80,7 @@ temp_cl = tf.keras.Sequential([
     tf.keras.layers.Dense(NUM_CLASSES, activation=tf.nn.softmax, input_shape=(CONCATENATED_DIM,))
 ])
 
+# The Server maintains 32-bit arrays to minimize aggregation memory and bandwidth
 dummy_weights = [
     temp_fe_class.layers[0].kernel.numpy().astype(np.float32),
     temp_fe_class.layers[0].bias.numpy().astype(np.float32),
@@ -157,12 +158,9 @@ class FlowerClient(fl.client.NumPyClient):
             frozen_params = tf.stop_gradient(v_q_full * (1.0 - binary_mask))
             v_q_effective = active_params + frozen_params
             
-            # 3. PURE 32-BIT Quantum Circuit Execution
+            # 3. Native 64-bit Quantum Execution
             q_outputs_tuple = self.local_qnode(quantum_inputs, v_q_effective)
             q_outputs = tf.stack(q_outputs_tuple, axis=1)
-
-            q_outputs = tf.cast(q_outputs, tf.float32)
-
             q_outputs = tf.ensure_shape(q_outputs, [None, QUANTUM_OUTPUT_DIM])
             
             # 4. Concatenation 
@@ -177,8 +175,8 @@ class FlowerClient(fl.client.NumPyClient):
             # 6. FEDPROX: PROXIMAL TERM CALCULATION
             trainable_vars = [v_fe_c_k, v_fe_c_b, v_fe_q_k, v_fe_q_b, v_q_full, v_cl_k, v_cl_b]
             
-            proximal_term = tf.constant(0.0, dtype=tf.float32)
-            mu_tensor = tf.constant(mu, dtype=tf.float32)
+            proximal_term = tf.constant(0.0, dtype=tf.float64)
+            mu_tensor = tf.constant(mu, dtype=tf.float64)
             
             if mu > 0.0:
                 for i in [0, 1, 2, 3, 5, 6]:
@@ -189,7 +187,7 @@ class FlowerClient(fl.client.NumPyClient):
             
             total_loss = classification_loss + (mu_tensor / 2.0) * proximal_term
         
-        # 7. Gradient Calculation
+        # 7. Gradient Calculation (Parameter-Shift operates safely in 64-bit)
         grads = tape.gradient(total_loss, trainable_vars)
         
         # 8. Apply Gradients
@@ -212,27 +210,28 @@ class FlowerClient(fl.client.NumPyClient):
                 activation_rate=activation_rate
             )
             
-            v_fe_c_k = tf.Variable(w_fe_c_k, dtype=tf.float32)
-            v_fe_c_b = tf.Variable(w_fe_c_b, dtype=tf.float32)
-            v_fe_q_k = tf.Variable(w_fe_q_k, dtype=tf.float32)
-            v_fe_q_b = tf.Variable(w_fe_q_b, dtype=tf.float32)
-            v_cl_k = tf.Variable(w_cl_k, dtype=tf.float32)
-            v_cl_b = tf.Variable(w_cl_b, dtype=tf.float32)
-            v_q_full = tf.Variable(w_q, dtype=tf.float32)
+            # Upcast received 32-bit network parameters into 64-bit for local graph execution
+            v_fe_c_k = tf.Variable(w_fe_c_k, dtype=tf.float64)
+            v_fe_c_b = tf.Variable(w_fe_c_b, dtype=tf.float64)
+            v_fe_q_k = tf.Variable(w_fe_q_k, dtype=tf.float64)
+            v_fe_q_b = tf.Variable(w_fe_q_b, dtype=tf.float64)
+            v_cl_k = tf.Variable(w_cl_k, dtype=tf.float64)
+            v_cl_b = tf.Variable(w_cl_b, dtype=tf.float64)
+            v_q_full = tf.Variable(w_q, dtype=tf.float64)
             
             global_vars = [
-                tf.constant(w_fe_c_k, dtype=tf.float32),
-                tf.constant(w_fe_c_b, dtype=tf.float32),
-                tf.constant(w_fe_q_k, dtype=tf.float32),
-                tf.constant(w_fe_q_b, dtype=tf.float32),
-                tf.constant(w_q, dtype=tf.float32),
-                tf.constant(w_cl_k, dtype=tf.float32),
-                tf.constant(w_cl_b, dtype=tf.float32)
+                tf.constant(w_fe_c_k, dtype=tf.float64),
+                tf.constant(w_fe_c_b, dtype=tf.float64),
+                tf.constant(w_fe_q_k, dtype=tf.float64),
+                tf.constant(w_fe_q_b, dtype=tf.float64),
+                tf.constant(w_q, dtype=tf.float64),
+                tf.constant(w_cl_k, dtype=tf.float64),
+                tf.constant(w_cl_b, dtype=tf.float64)
             ]
             
-            mask_array = np.zeros(QUANTUM_PARAMS, dtype=np.float32)
+            mask_array = np.zeros(QUANTUM_PARAMS, dtype=np.float64)
             mask_array[selected_indices] = 1.0
-            binary_mask = tf.constant(mask_array, dtype=tf.float32)
+            binary_mask = tf.constant(mask_array, dtype=tf.float64)
             
             with qml.Tracker() as tracker:
                 for _ in range(steps_per_round):
@@ -248,21 +247,27 @@ class FlowerClient(fl.client.NumPyClient):
             updated_full_q = v_q_full.numpy()
             updated_active_q = updated_full_q[selected_indices]
             
+            # --- NETWORK BANDWIDTH COMPRESSION ---
+            # Cast the 64-bit variables back to 32-bit floats before transmitting over the network
             payload_to_send = [
-                v_fe_c_k.numpy(), v_fe_c_b.numpy(),
-                v_fe_q_k.numpy(), v_fe_q_b.numpy(),
-                updated_active_q,  
-                v_cl_k.numpy(), v_cl_b.numpy()
+                v_fe_c_k.numpy().astype(np.float32), 
+                v_fe_c_b.numpy().astype(np.float32),
+                v_fe_q_k.numpy().astype(np.float32), 
+                v_fe_q_b.numpy().astype(np.float32),
+                updated_active_q.astype(np.float32),  
+                v_cl_k.numpy().astype(np.float32), 
+                v_cl_b.numpy().astype(np.float32)
             ]
             
             self.current_weights = [
                 payload_to_send[0], payload_to_send[1],
                 payload_to_send[2], payload_to_send[3],
-                updated_full_q,
+                updated_full_q.astype(np.float32), # Cache full weights in 32-bit
                 payload_to_send[5], payload_to_send[6]
             ]
 
             executions = tracker.totals.get('executions', 0)
+            # The calculation accurately reflects a 32-bit payload (4 bytes per parameter)
             total_params_sent = sum(w.size for w in payload_to_send)
             payload_kb = (total_params_sent * 4) / 1024 
             print(f"[Client {self.cid}] Uplink: {payload_kb:.2f} KB | Active Rate: {activation_rate*100}% | Execs: {executions}")
@@ -279,13 +284,13 @@ class FlowerClient(fl.client.NumPyClient):
         try:
             w_fe_c_k, w_fe_c_b, w_fe_q_k, w_fe_q_b, w_q, w_cl_k, w_cl_b = parameters
             
-            v_fe_c_k = tf.constant(w_fe_c_k, dtype=tf.float32)
-            v_fe_c_b = tf.constant(w_fe_c_b, dtype=tf.float32)
-            v_fe_q_k = tf.constant(w_fe_q_k, dtype=tf.float32)
-            v_fe_q_b = tf.constant(w_fe_q_b, dtype=tf.float32)
-            v_q = tf.constant(w_q, dtype=tf.float32)
-            v_cl_k = tf.constant(w_cl_k, dtype=tf.float32)
-            v_cl_b = tf.constant(w_cl_b, dtype=tf.float32)
+            v_fe_c_k = tf.constant(w_fe_c_k, dtype=tf.float64)
+            v_fe_c_b = tf.constant(w_fe_c_b, dtype=tf.float64)
+            v_fe_q_k = tf.constant(w_fe_q_k, dtype=tf.float64)
+            v_fe_q_b = tf.constant(w_fe_q_b, dtype=tf.float64)
+            v_q = tf.constant(w_q, dtype=tf.float64)
+            v_cl_k = tf.constant(w_cl_k, dtype=tf.float64)
+            v_cl_b = tf.constant(w_cl_b, dtype=tf.float64)
             
             loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
             total_loss = 0.0
@@ -295,12 +300,9 @@ class FlowerClient(fl.client.NumPyClient):
                 classical_features = tf.nn.relu(tf.matmul(x_batch, v_fe_c_k) + v_fe_c_b)
                 quantum_inputs = tf.nn.relu(tf.matmul(x_batch, v_fe_q_k) + v_fe_q_b)
                 
-                # 3. PURE 32-BIT Quantum Execution
                 q_outputs_tuple = self.local_qnode(quantum_inputs, v_q)
                 q_outputs = tf.stack(q_outputs_tuple, axis=1)
-
-                q_outputs = tf.cast(q_outputs, tf.float32)
-
+                
                 merged_features = tf.concat([classical_features, q_outputs], axis=1)
                 
                 logits = tf.matmul(merged_features, v_cl_k) + v_cl_b
@@ -358,7 +360,8 @@ def client_fn(context: Context) -> fl.client.Client:
         partition = fds.load_partition(client_id, "train")
         partition.set_format("numpy")
         
-        X_client = np.array(partition["image"]).reshape(-1, N_FEATURES).astype('float32') / 255.0
+        # Load local data natively as 64-bit for the TF graph
+        X_client = np.array(partition["image"]).reshape(-1, N_FEATURES).astype('float64') / 255.0
         y_client = np.array(partition["character"])
         
         split_idx = int(len(X_client) * 0.8)
