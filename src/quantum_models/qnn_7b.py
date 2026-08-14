@@ -8,16 +8,21 @@ tf.keras.backend.set_floatx('float64')
 n_qubits = 3
 
 def create_qnode():
-    # Καρφώνουμε το C++ CPU simulator για απόλυτη παραλληλία, αγνοώντας την GPU
-    dev = qml.device("lightning.qubit", wires=n_qubits + 1)
-    print("[*] PennyLane Quantum Device: lightning.qubit (CPU Parallel Mode)")
+    # Καρφώνουμε το C++ CPU simulator για απόλυτη παραλληλία, αγνοώντας την GPU.
+    # Προσθήκη c_dtype=np.complex128 για απόλυτη συμβατότητα με το tf.float64 (double) του TensorFlow.
+    dev = qml.device("lightning.qubit", wires=n_qubits + 1, c_dtype=np.complex128)
+    print("[*] PennyLane Quantum Device: lightning.qubit (CPU Parallel Mode - 64-bit locked)")
    
     @qml.qnode(dev, interface="tf", diff_method="parameter-shift")
     def _qnode(inputs, weights_list):
+        # Αυστηρό casting σε 64-bit precision μέσα στο graph για αποφυγή InvalidArgumentError
         inputs = tf.cast(inputs, tf.float64)
+        weights_list = tf.cast(weights_list, tf.float64)
+        
         qml.AngleEmbedding(inputs, wires=range(n_qubits + 1))
 
-        # Weights_list is now a list. Index lookups (e.g., weights_list[0]) will return individual scalar tensors.
+        # Το weights_list είναι πλέον ένα 1D tf.Tensor (αφαιρέσαμε το unstack). 
+        # Το indexing μέσα στην custom_layer (π.χ. weights[index]) λειτουργεί εγγενώς στο TensorFlow.
         custom_layer(weights_list, n_qubits)
        
         return [qml.expval(qml.PauliZ(wires=i)) for i in range(n_qubits)]
