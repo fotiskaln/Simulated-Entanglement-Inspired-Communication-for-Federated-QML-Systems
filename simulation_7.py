@@ -181,73 +181,71 @@ class FlowerClient(fl.client.NumPyClient):
         return self.current_weights
 
     @tf.function(autograph=False)
-    def train_step(self, x_batch, y_batch, v_fe_c_k, v_fe_c_b, v_fe_q_k, v_fe_q_b, v_q_full, v_cl_k, v_cl_b, binary_mask, optimizer):
+    def train_step(self, x_batch, y_batch, v_fe_c_k, v_fe_c_b, v_fe_q_k, v_fe_q_b, v_q_full, v_cl_k, v_cl_b, binary_mask, optimizer, global_vars, mu):
         """
         Executes a single training step using the Parallel Hybrid Concatenation architecture.
-        Maintains the stop_gradient logic for simulated sparse communication.
+        Includes FedProx proximal term for Non-IID data stabilization.
         """
         loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
         
         with tf.GradientTape() as tape:
-            # -----------------------------------------------------
-            # STEP 1: PARALLEL FEATURE EXTRACTION
-            # -----------------------------------------------------
-            # Path A: Large classical representation (Shape: Batch x 64)
+            # 1. Parallel Feature Extraction
             classical_features = tf.nn.relu(tf.matmul(x_batch, v_fe_c_k) + v_fe_c_b)
-            
-            # Path B: Small quantum input representation (Shape: Batch x 4)
             quantum_inputs = tf.nn.relu(tf.matmul(x_batch, v_fe_q_k) + v_fe_q_b)
             
-            # -----------------------------------------------------
-            # STEP 2: QUANTUM SPARSITY MASKING (SIMULATED ENTANGLEMENT)
-            # -----------------------------------------------------
+            # 2. Quantum Sparsity Masking (Simulated Entanglement)
             active_params = v_q_full * binary_mask
             frozen_params = tf.stop_gradient(v_q_full * (1.0 - binary_mask))
             v_q_effective = active_params + frozen_params
             
-            # MENTOR FIX 1b: Convert the 1D tensor to a list of scalar tensors
-            # This ensures compatibility with PennyLane's custom indexing layers.
+            # Unstack for PennyLane compatibility
             v_q_list = tf.unstack(v_q_effective)
             
-            # -----------------------------------------------------
-            # STEP 3: QUANTUM CIRCUIT EXECUTION
-            # -----------------------------------------------------
+            # 3. Quantum Circuit Execution
             q_outputs_tuple = self.local_qnode(quantum_inputs, v_q_list) 
-            
-            # Stack the tuple into a tensor (Shape: Batch x 3)
             q_outputs = tf.cast(tf.stack(q_outputs_tuple, axis=1), tf.float64)
-            q_outputs = tf.ensure_shape(q_outputs, [None, QUANTUM_OUTPUT_DIM])
+            q_outputs = tf.ensure_shape(q_outputs, [None, QUANTUM_OUTPUT_DIM]) # Make sure QUANTUM_OUTPUT_DIM is 3
             
-            # -----------------------------------------------------
-            # STEP 4: MENTOR FIX - CONCATENATION 
-            # -----------------------------------------------------
-            # We merge the wide classical vector (64) and quantum vector (3)
-            # Resulting Shape: Batch x 67
+            # 4. Concatenation (Merge classical and quantum features)
             merged_features = tf.concat([classical_features, q_outputs], axis=1)
             
-            # -----------------------------------------------------
-            # STEP 5: FINAL CLASSIFICATION
-            # -----------------------------------------------------
-            # The classifier now has enough dimensionality to map to 62 classes safely.
+            # 5. Final Classification
             logits = tf.nn.softmax(tf.matmul(merged_features, v_cl_k) + v_cl_b)
             y_batch = tf.reshape(y_batch, [-1])
-            loss_value = loss_fn(y_batch, logits)
+            
+            # Standard Classification Loss
+            classification_loss = loss_fn(y_batch, logits)
         
-        # 6. Gradient Calculation for all 7 trainable variables
-        trainable_vars = [v_fe_c_k, v_fe_c_b, v_fe_q_k, v_fe_q_b, v_q_full, v_cl_k, v_cl_b]
-        grads = tape.gradient(loss_value, trainable_vars)
+            # -----------------------------------------------------
+            # 6. FEDPROX: PROXIMAL TERM CALCULATION
+            # -----------------------------------------------------
+            trainable_vars = [v_fe_c_k, v_fe_c_b, v_fe_q_k, v_fe_q_b, v_q_full, v_cl_k, v_cl_b]
+            
+            proximal_term = 0.0
+            if mu > 0.0:
+                # Calculate L2 distance between local trainable vars and frozen global vars
+                for local_var, global_var in zip(trainable_vars, global_vars):
+                    proximal_term += tf.reduce_sum(tf.square(local_var - global_var))
+            
+            # Total loss = CrossEntropy + (mu / 2) * ||w_local - w_global||^2
+            total_loss = classification_loss + (mu / 2.0) * proximal_term
         
-        # 7. Apply Gradients
+        # 7. Gradient Calculation using TOTAL LOSS
+        grads = tape.gradient(total_loss, trainable_vars)
+        
+        # 8. Apply Gradients
         optimizer.apply_gradients(zip(grads, trainable_vars))
         
-        return loss_value
+        return total_loss
 
     def fit(self, parameters, config):
         try:
             server_round = config.get("server_round", 1)
-            activation_rate = config.get("activation_rate", 1.0) # Defaulting to 1.0 for baseline!
-            steps_per_round = config.get("local_steps", 100) # Increased to 100 as requested
-            
+            activation_rate = config.get("activation_rate", 1.0) 
+            steps_per_round = config.get("local_steps", 100) 
+            # NEW: Get the FedProx proximal weight (mu) from server config, default to 0.0 (FedAvg behavior)
+            mu = config.get("mu", 0.0) 
+
             # Unpacking all 7 variables
             w_fe_c_k, w_fe_c_b, w_fe_q_k, w_fe_q_b, w_q, w_cl_k, w_cl_b = parameters
             
@@ -257,7 +255,7 @@ class FlowerClient(fl.client.NumPyClient):
                 activation_rate=activation_rate
             )
             
-            # Constructing TensorFlow variables
+            # Constructing local trainable TensorFlow variables
             v_fe_c_k = tf.Variable(w_fe_c_k, dtype=tf.float64)
             v_fe_c_b = tf.Variable(w_fe_c_b, dtype=tf.float64)
             v_fe_q_k = tf.Variable(w_fe_q_k, dtype=tf.float64)
@@ -266,11 +264,22 @@ class FlowerClient(fl.client.NumPyClient):
             v_cl_b = tf.Variable(w_cl_b, dtype=tf.float64)
             v_q_full = tf.Variable(w_q, dtype=tf.float64)
             
+            # NEW: Store global weights as constants for FedProx penalty calculation
+            global_vars = [
+                tf.constant(w_fe_c_k, dtype=tf.float64),
+                tf.constant(w_fe_c_b, dtype=tf.float64),
+                tf.constant(w_fe_q_k, dtype=tf.float64),
+                tf.constant(w_fe_q_b, dtype=tf.float64),
+                tf.constant(w_q, dtype=tf.float64),
+                tf.constant(w_cl_k, dtype=tf.float64),
+                tf.constant(w_cl_b, dtype=tf.float64)
+            ]
+            
             mask_array = np.zeros(QUANTUM_PARAMS, dtype=np.float64)
             mask_array[selected_indices] = 1.0
             binary_mask = tf.constant(mask_array, dtype=tf.float64)
 
-            # MENTOR FIX 3: Replaced SGD with Adam and set learning rate to 0.001
+            # Replaced SGD with Adam for baseline testing
             optimizer = tf.keras.optimizers.Adam(learning_rate=0.001)
             
             with qml.Tracker() as tracker:
@@ -280,7 +289,8 @@ class FlowerClient(fl.client.NumPyClient):
                         x_batch, y_batch, 
                         v_fe_c_k, v_fe_c_b, v_fe_q_k, v_fe_q_b, 
                         v_q_full, v_cl_k, v_cl_b, 
-                        binary_mask, optimizer
+                        binary_mask, optimizer,
+                        global_vars, mu  # NEW: Pass FedProx arguments to train_step
                     )
             
             # Payload construction with the dynamically updated active quantum weights
@@ -327,7 +337,7 @@ class FlowerClient(fl.client.NumPyClient):
             v_cl_k = tf.constant(w_cl_k, dtype=tf.float64)
             v_cl_b = tf.constant(w_cl_b, dtype=tf.float64)
             
-            # Mentor Fix 1b: Unstack for evaluate as well
+            # Unstack for evaluate compatibility
             v_q_list = tf.unstack(v_q)
             
             loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
@@ -512,7 +522,8 @@ if __name__ == "__main__":
         return {
             "server_round": server_round,
             "activation_rate": args.activation_rate,
-            "local_steps": args.local_steps
+            "local_steps": args.local_steps,
+            "mu": 0.1  # <-- NEW: Ορίζουμε το Proximal term factor (FedProx)
         }
 
     strategy = SeedSynchronizedStrategy(
