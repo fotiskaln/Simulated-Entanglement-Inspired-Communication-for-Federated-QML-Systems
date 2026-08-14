@@ -160,6 +160,9 @@ class FlowerClient(fl.client.NumPyClient):
             # 3. PURE 32-BIT Quantum Circuit Execution
             q_outputs_tuple = self.local_qnode(quantum_inputs, v_q_effective)
             q_outputs = tf.stack(q_outputs_tuple, axis=1)
+
+            q_outputs = tf.cast(q_outputs, tf.float32)
+
             q_outputs = tf.ensure_shape(q_outputs, [None, QUANTUM_OUTPUT_DIM])
             
             # 4. Concatenation 
@@ -295,7 +298,9 @@ class FlowerClient(fl.client.NumPyClient):
                 # 3. PURE 32-BIT Quantum Execution
                 q_outputs_tuple = self.local_qnode(quantum_inputs, v_q)
                 q_outputs = tf.stack(q_outputs_tuple, axis=1)
-                
+
+                q_outputs = tf.cast(q_outputs, tf.float32)
+
                 merged_features = tf.concat([classical_features, q_outputs], axis=1)
                 
                 logits = tf.matmul(merged_features, v_cl_k) + v_cl_b
