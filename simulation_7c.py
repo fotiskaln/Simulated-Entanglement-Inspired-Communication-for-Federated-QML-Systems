@@ -186,6 +186,8 @@ class FlowerClient(fl.client.NumPyClient):
             y_batch = tf.reshape(y_batch, [-1])
             
             classification_loss = loss_fn(y_batch, logits)
+
+            classification_loss = tf.cast(classification_loss, tf.float32)
         
             # 6. FEDPROX: PROXIMAL TERM CALCULATION
             trainable_vars = [v_fe_c_k, v_fe_c_b, v_fe_q_k, v_fe_q_b, v_q_full, v_cl_k, v_cl_b]
