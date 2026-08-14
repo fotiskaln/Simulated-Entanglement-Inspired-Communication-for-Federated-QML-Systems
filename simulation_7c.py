@@ -61,14 +61,14 @@ from src.quantum_models.qnn_7c import create_qnode
 # 2. DATA LOAD & ARCHITECTURE CONSTANTS
 # ==========================================
 NUM_CLIENTS = 10
-N_FEATURES = 784  
-NUM_CLASSES = 62  
+N_FEATURES = 784
+NUM_CLASSES = 62
 QUANTUM_PARAMS = 32
 
 # --- NEW HYBRID ARCHITECTURE DIMS ---
-CLASSICAL_FEATURES_DIM = 64  
-QUANTUM_INPUT_DIM = 4  
-QUANTUM_OUTPUT_DIM = 3  
+CLASSICAL_FEATURES_DIM = 64
+QUANTUM_INPUT_DIM = 4
+QUANTUM_OUTPUT_DIM = 3
 CONCATENATED_DIM = CLASSICAL_FEATURES_DIM + QUANTUM_OUTPUT_DIM  # 64 + 3 = 67
 
 print("[*] Downloading/Loading FEMNIST via flwr_datasets...")
@@ -89,13 +89,13 @@ temp_cl = tf.keras.Sequential([
 ])
 
 dummy_weights = [
-    temp_fe_class.layers[0].kernel.numpy().astype(np.float32),  
-    temp_fe_class.layers[0].bias.numpy().astype(np.float32),    
-    temp_fe_quant.layers[0].kernel.numpy().astype(np.float32),  
-    temp_fe_quant.layers[0].bias.numpy().astype(np.float32),    
+    temp_fe_class.layers[0].kernel.numpy().astype(np.float32),
+    temp_fe_class.layers[0].bias.numpy().astype(np.float32),
+    temp_fe_quant.layers[0].kernel.numpy().astype(np.float32),
+    temp_fe_quant.layers[0].bias.numpy().astype(np.float32),
     np.random.uniform(0, 2 * np.pi, QUANTUM_PARAMS).astype(np.float32), 
-    temp_cl.layers[0].kernel.numpy().astype(np.float32),        
-    temp_cl.layers[0].bias.numpy().astype(np.float32)           
+    temp_cl.layers[0].kernel.numpy().astype(np.float32),
+    temp_cl.layers[0].bias.numpy().astype(np.float32)
 ]
 
 print(f"[*] Server init: Parallel Hybrid Concatenation Model.")
@@ -368,6 +368,14 @@ class FlowerClient(fl.client.NumPyClient):
 CLIENT_DATA_CACHE = {}
 
 def client_fn(context: Context) -> fl.client.Client:
+    # --- RAY WORKER STATE LOCK ---
+    # Forces this specific Ray worker process to respect 64-bit precision.
+    # This prevents PennyLane from silently downcasting the QNode output back to 
+    # float32 before handing it to the C++ graph, fixing the pyfunc_2 mismatch.
+    import tensorflow as tf
+    tf.keras.backend.set_floatx('float64')
+    # -----------------------------
+
     cid = context.node_config["partition-id"]
     client_id = int(cid)
     

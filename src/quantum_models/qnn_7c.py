@@ -7,18 +7,23 @@ tf.keras.backend.set_floatx('float32')
 # Define global quantum configuration
 n_qubits = 3
 
+
 def create_qnode():
-    # Επαναφέρουμε το c_dtype σε complex128. Το QNode δουλεύει πλέον σε ένα "64-bit sandbox"
-    dev = qml.device("lightning.qubit", wires=n_qubits + 1, c_dtype=np.complex128)
-    print("[*] PennyLane Quantum Device: lightning.qubit (CPU Parallel Mode - 64-bit Internal Sandbox)")
+    # c_dtype=np.complex64 forces the C++ simulator to use 32-bit math, perfectly matching tf.float32
+    dev = qml.device("lightning.qubit", wires=n_qubits + 1, c_dtype=np.complex64)
+    print("[*] PennyLane Quantum Device: lightning.qubit (CPU Parallel Mode - 32-bit locked)")
     
     @qml.qnode(dev, interface="tf", diff_method="parameter-shift")
     def _qnode(inputs, weights_list):
+        # NO CASTING NEEDED: We natively accept tf.float32 tensors
         qml.AngleEmbedding(inputs, wires=range(n_qubits + 1))
         custom_layer(weights_list, n_qubits)
+        
         return [qml.expval(qml.PauliZ(wires=i)) for i in range(n_qubits)]
     
     return _qnode
+
+# (custom_layer remains exactly the same)
 
 def custom_layer(weights, n_qubits):
     index = 0  
