@@ -16,7 +16,6 @@ os.environ['MKL_NUM_THREADS'] = '1'
 # Suppresses TensorFlow C++ backend diagnostic messages.
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
 
-# Patches Protobuf incompatibility issues often found in cloud environments.
 try:
     from google.protobuf.message_factory import MessageFactory
     def get_message_class(self, descriptor):
@@ -29,13 +28,11 @@ import numpy as np
 import tensorflow as tf
 
 # Restricts TensorFlow inter/intra operation threads to prevent CPU contention
-# during massive Ray multiprocessing simulations.
 tf.config.threading.set_inter_op_parallelism_threads(1)
 tf.config.threading.set_intra_op_parallelism_threads(1)
 
 print("[*] Hardware configured: GPU disabled. Threading locked to 1 CPU core per worker.")
 
-# Filters out expected complex warnings from PennyLane execution.
 warnings.filterwarnings("ignore", message=".*complex.*")
 class ComplexWarningFilter(logging.Filter):
     def filter(self, record):
@@ -45,7 +42,7 @@ logger = tf.get_logger()
 logger.setLevel(logging.ERROR)
 logger.addFilter(ComplexWarningFilter())
 
-# Enforces float32 precision globally to guarantee computational compatibility with PennyLane.
+# Enforces float32 precision globally
 tf.keras.backend.set_floatx('float32')
 
 import flwr as fl
@@ -61,22 +58,17 @@ from src.quantum_models.qnn_7c import create_qnode
 # 2. DATA LOAD & ARCHITECTURE CONSTANTS
 # ==========================================
 NUM_CLIENTS = 10
-N_FEATURES = 784  
-NUM_CLASSES = 62  
+N_FEATURES = 784
+NUM_CLASSES = 62
 QUANTUM_PARAMS = 32
 
-# --- NEW HYBRID ARCHITECTURE DIMS ---
-CLASSICAL_FEATURES_DIM = 64  
-QUANTUM_INPUT_DIM = 4  
-QUANTUM_OUTPUT_DIM = 3  
-CONCATENATED_DIM = CLASSICAL_FEATURES_DIM + QUANTUM_OUTPUT_DIM  # 64 + 3 = 67
+CLASSICAL_FEATURES_DIM = 64
+QUANTUM_INPUT_DIM = 4
+QUANTUM_OUTPUT_DIM = 3
+CONCATENATED_DIM = CLASSICAL_FEATURES_DIM + QUANTUM_OUTPUT_DIM
 
 print("[*] Downloading/Loading FEMNIST via flwr_datasets...")
 fds = FederatedDataset(dataset="flwrlabs/femnist", partitioners={"train": NUM_CLIENTS})
-
-# ---------------------------------------------------------
-# MENTOR FIX: Parallel Hybrid Architecture Initialization
-# ---------------------------------------------------------
 
 temp_fe_class = tf.keras.Sequential([
     tf.keras.layers.Dense(CLASSICAL_FEATURES_DIM, activation=tf.nn.relu, input_shape=(N_FEATURES,))
@@ -89,13 +81,13 @@ temp_cl = tf.keras.Sequential([
 ])
 
 dummy_weights = [
-    temp_fe_class.layers[0].kernel.numpy().astype(np.float32),  
-    temp_fe_class.layers[0].bias.numpy().astype(np.float32),    
-    temp_fe_quant.layers[0].kernel.numpy().astype(np.float32),  
-    temp_fe_quant.layers[0].bias.numpy().astype(np.float32),    
+    temp_fe_class.layers[0].kernel.numpy().astype(np.float32),
+    temp_fe_class.layers[0].bias.numpy().astype(np.float32),
+    temp_fe_quant.layers[0].kernel.numpy().astype(np.float32),
+    temp_fe_quant.layers[0].bias.numpy().astype(np.float32),
     np.random.uniform(0, 2 * np.pi, QUANTUM_PARAMS).astype(np.float32), 
-    temp_cl.layers[0].kernel.numpy().astype(np.float32),        
-    temp_cl.layers[0].bias.numpy().astype(np.float32)           
+    temp_cl.layers[0].kernel.numpy().astype(np.float32),
+    temp_cl.layers[0].bias.numpy().astype(np.float32)
 ]
 
 print(f"[*] Server init: Parallel Hybrid Concatenation Model.")
@@ -136,7 +128,6 @@ class FlowerClient(fl.client.NumPyClient):
         self.local_qnode = create_qnode()
         self.optimizer = tf.keras.optimizers.Adam(learning_rate=0.001)
 
-        # PERSISTENT DATA PIPELINES
         train_batch_size = 32
         self.train_dataset = tf.data.Dataset.from_tensor_slices((self.x_train, self.y_train))
         self.train_dataset = self.train_dataset.cache()
@@ -166,17 +157,10 @@ class FlowerClient(fl.client.NumPyClient):
             frozen_params = tf.stop_gradient(v_q_full * (1.0 - binary_mask))
             v_q_effective = active_params + frozen_params
             
-            # --- PRECISION BRIDGE (START) ---
-            # 3. Quantum Circuit Execution
-            quantum_inputs_64 = tf.cast(quantum_inputs, tf.float64)
-            v_q_effective_64 = tf.cast(v_q_effective, tf.float64)
-            
-            q_outputs_tuple = self.local_qnode(quantum_inputs_64, v_q_effective_64)
-            q_outputs_64 = tf.stack(q_outputs_tuple, axis=1)
-            
-            q_outputs = tf.cast(q_outputs_64, tf.float32)
+            # 3. PURE 32-BIT Quantum Circuit Execution
+            q_outputs_tuple = self.local_qnode(quantum_inputs, v_q_effective)
+            q_outputs = tf.stack(q_outputs_tuple, axis=1)
             q_outputs = tf.ensure_shape(q_outputs, [None, QUANTUM_OUTPUT_DIM])
-            # --- PRECISION BRIDGE (END) ---
             
             # 4. Concatenation 
             merged_features = tf.concat([classical_features, q_outputs], axis=1)
@@ -308,15 +292,9 @@ class FlowerClient(fl.client.NumPyClient):
                 classical_features = tf.nn.relu(tf.matmul(x_batch, v_fe_c_k) + v_fe_c_b)
                 quantum_inputs = tf.nn.relu(tf.matmul(x_batch, v_fe_q_k) + v_fe_q_b)
                 
-                # --- PRECISION BRIDGE (START) ---
-                quantum_inputs_64 = tf.cast(quantum_inputs, tf.float64)
-                v_q_64 = tf.cast(v_q, tf.float64)
-                
-                q_outputs_tuple = self.local_qnode(quantum_inputs_64, v_q_64)
-                q_outputs_64 = tf.stack(q_outputs_tuple, axis=1)
-                
-                q_outputs = tf.cast(q_outputs_64, tf.float32)
-                # --- PRECISION BRIDGE (END) ---
+                # 3. PURE 32-BIT Quantum Execution
+                q_outputs_tuple = self.local_qnode(quantum_inputs, v_q)
+                q_outputs = tf.stack(q_outputs_tuple, axis=1)
                 
                 merged_features = tf.concat([classical_features, q_outputs], axis=1)
                 
