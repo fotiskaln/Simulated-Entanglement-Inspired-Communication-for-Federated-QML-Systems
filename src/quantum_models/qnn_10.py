@@ -1,20 +1,3 @@
-# ==========================================================================
-# src/quantum_models/qnn_9c.py
-#
-# Quantum model for the Simulated-Entanglement FQML system.
-# Everything circuit-related lives here: ansatz, device, QNode factories, and
-# the properties of the ansatz (parameter count, dead parameters).
-#
-# This module deliberately does NOT import TensorFlow. The TF interface is
-# selected by the string "tf" passed to qml.qnode; PennyLane resolves it
-# internally. Keeping TF out of here means the module can be imported and
-# inspected without touching TF global state (dtype policy, threading), which
-# is exactly the state that caused the FIX-1 bug in the driver script.
-#
-# Being a real importable module (rather than code in __main__) also means the
-# module body DOES execute inside Ray workers, unlike the simulation script.
-# ==========================================================================
-
 import numpy as np
 import pennylane as qml
 
@@ -27,26 +10,6 @@ QUANTUM_PARAMS = 32          # total gate parameters in the ansatz
 QUANTUM_INPUT_DIM = 4        # AngleEmbedding operates on all N_WIRES
 QUANTUM_OUTPUT_DIM = 3       # one PauliZ expectation per measured wire
 
-# --------------------------------------------------------------------------
-# [FIX-2] Structurally dead parameters.
-#
-# The ansatz terminates in `for i in range(N_WIRES): qml.RZ(w[idx], wires=i)`
-# immediately before `qml.expval(qml.PauliZ(...))`. RZ(theta) = exp(-i theta Z/2)
-# is diagonal in the Z measurement basis and therefore commutes with the
-# observable:
-#
-#     [RZ(theta), sigma_z] = 0  =>  <psi| RZ^dag sigma_z RZ |psi> = <psi| sigma_z |psi>
-#
-# so dL/dtheta_i == 0 EXACTLY for i in {28, 29, 30, 31}. Wire 3 is additionally
-# never measured. Verified numerically: |grad| < 1e-12 at exactly these four
-# indices, O(1e-1) everywhere else.
-#
-# The ansatz therefore has 28 effective parameters, not 32. Freezing a dead
-# parameter costs nothing, which would bias any sparsity-vs-accuracy ablation
-# upward; LIVE_PARAMS is the pool the shared mask must draw from.
-#
-# The clean long-term fix is to delete the terminal RZ block below.
-# --------------------------------------------------------------------------
 DEAD_PARAMS = np.array([28, 29, 30, 31], dtype=np.int64)
 LIVE_PARAMS = np.setdiff1d(np.arange(QUANTUM_PARAMS), DEAD_PARAMS)
 
@@ -87,7 +50,7 @@ def custom_layer(w, n=N_QUBITS):
     for p in [(0, 1), (1, 2), (2, 3), (3, 0)]:
         qml.CNOT(wires=p)
     for i in range(n + 1):
-        qml.RZ(w[idx], wires=i); idx += 1        # <-- dead block, see FIX-2
+        qml.RZ(w[idx], wires=i); idx += 1   
     return idx
 
 
@@ -101,25 +64,11 @@ def make_device(name="lightning.qubit"):
 
 
 def make_eval_device():
-    """[FIX-27] Evaluation device: default.qubit, NOT lightning.qubit.
-
+    """Evaluation device: default.qubit, NOT lightning.qubit.
     lightning.qubit executes a broadcast tape by expanding it into one C++ call
     per sample, so at 4 wires the binding overhead dominates the 16-amplitude
     linear algebra. default.qubit supports parameter broadcasting natively and
     propagates a single (batch, 16) statevector in numpy.
-
-    Measured, forward-only, 2000 samples, 4 wires:
-
-        device                 chunk   seconds   ms/sample   speed-up
-        lightning.qubit c128     256      1.18       0.590       1.0x
-        lightning.qubit c128    2000      1.03       0.516       1.1x
-        default.qubit            256      0.09       0.043      13.7x
-        default.qubit           2000      0.03       0.015      40.1x
-
-    Agreement with lightning.qubit: max|difference| = 5.0e-16.
-
-    Pass the whole evaluation set as ONE chunk -- chunking defeats the
-    vectorisation (13.7x vs 40.1x above).
     """
     return qml.device("default.qubit", wires=N_WIRES)
 
@@ -130,48 +79,6 @@ def make_eval_device():
 def make_sparse_qnode(dev, frozen_values, active_indices,
                       diff_method="parameter-shift"):
     """QNode whose only differentiable weight argument is the ACTIVE subset.
-
-    [FIX-3] REAL sparsity, not simulated sparsity.
-    ------------------------------------------------------------------
-    The earlier formulation passed one 32-element tensor into the QNode:
-
-        eff = w * mask + tf.stop_gradient(w * (1 - mask))
-
-    PennyLane then marks every derived gate parameter trainable and param_shift
-    emits 2N shifted tapes regardless of the mask; TF multiplies the resulting
-    VJP by zero afterwards. Gradients were masked correctly, but NO circuit
-    execution was saved. Measured, batch = 32:
-
-        activation_rate 1.00 / 0.50 / 0.25  ->  2016 / 2016 / 2016 executions
-
-    Passing the frozen values as plain Python floats makes them NON-trainable
-    tape parameters, so param_shift emits exactly 2k + 1 tapes:
-
-        executions = (2k + 1) * B
-
-    Measured against qml.Tracker with zero discrepancy:
-
-        rate    k   measured   (2k+1)B   vs dense
-        1.000  28       1824      1824    1.000x
-        0.750  21       1376      1376    0.754x
-        0.500  14        928       928    0.509x
-        0.250   7        480       480    0.263x
-        0.125   4        288       288    0.158x
-
-    [FIX-16] diff_method is selectable.
-    ------------------------------------------------------------------
-    parameter-shift and adjoint are BOTH exact (analytic, not stochastic) in
-    the noiseless infinite-shot regime. Measured agreement 3.55e-15 (float64
-    machine epsilon ~2.2e-16); at full-arm scale the losses differ by ~1e-8 and
-    the accuracy curves are identical to all printed digits.
-
-    Adjoint is ~10.6x faster per step but its execution count is 2B, CONSTANT
-    in k -- it derives no benefit from freezing, and it requires statevector
-    access, so it is NOT implementable on hardware. Use adjoint to obtain the
-    parameter trajectory cheaply; report cost under parameter-shift.
-
-    Note: parameter-shift cannot differentiate broadcast tape parameters
-    (PennyLane #4462), so a trainable quantum encoder requires adjoint.
     """
     pos = {int(i): j for j, i in enumerate(active_indices)}
     frozen = [float(v) for v in frozen_values]
@@ -199,7 +106,7 @@ def make_eval_qnode(dev):
 
 
 # ==========================================================================
-# Introspection helper -- reproduces the FIX-2 dead-parameter finding
+# Introspection helper 
 # ==========================================================================
 def find_dead_parameters(tol=1e-12, seed=0):
     """Returns the indices whose gradient is identically zero. Run this after

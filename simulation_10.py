@@ -1,32 +1,7 @@
-# ==========================================================================
-# Simulated Entanglement-Inspired Communication for Federated QML Systems
-# simulation_7c.py  --  HARDENED REVISION
-#
-# Changes vs. the previous revision are marked  # [FIX-n]  and explained in
-# the accompanying review notes. Read those before running.
-# ==========================================================================
-
 import os
 import logging
 import warnings
 
-# --------------------------------------------------------------------------
-# [FIX-1] Worker-safe runtime configuration.
-#
-# The previous version configured precision and threading at MODULE level.
-# Flower/Ray serialise `client_fn` (and everything it closes over) BY VALUE
-# with cloudpickle because it lives in __main__ -- the module body is never
-# executed inside the ClientAppActor. Consequently
-# `tf.keras.backend.set_floatx('float64')` never ran in the workers, Keras
-# losses defaulted to float32, and `classification_loss` (float32) could not
-# be added to `proximal_term` (float64). That is the reported AddV2 error.
-#
-# Evidence in your own log: the actors printed the banner from the *imported*
-# module qnn_7c.py, but never printed the banner from this module's body.
-#
-# Everything below is therefore (a) re-applied inside client_fn and
-# (b) made dtype-explicit so the code is correct even if floatx is wrong.
-# --------------------------------------------------------------------------
 def configure_runtime():
     os.environ.setdefault('CUDA_VISIBLE_DEVICES', '-1')
     os.environ.setdefault('OMP_NUM_THREADS', '1')
@@ -39,7 +14,7 @@ def configure_runtime():
         _tf.config.threading.set_inter_op_parallelism_threads(1)
         _tf.config.threading.set_intra_op_parallelism_threads(1)
     except RuntimeError:
-        pass  # already initialised in this process
+        pass 
     _tf.get_logger().setLevel(logging.ERROR)
 
 
@@ -50,7 +25,7 @@ import tensorflow as tf
 
 warnings.filterwarnings("ignore")
 
-DTYPE = tf.float64          # [FIX-1] single explicit source of truth
+DTYPE = tf.float64  
 NP_DTYPE = np.float64
 
 import flwr as fl
@@ -63,19 +38,12 @@ from src.federated.new_shared_seed import generate_sparse_mask
 # ==========================================================================
 # 1. ARCHITECTURE CONSTANTS  /  QUANTUM MODEL IMPORT
 # ==========================================================================
-# The quantum model lives in its own module again. Everything circuit-related
+# The quantum model lives in its own module. Everything circuit-related
 # -- ansatz, device, QNode factories, parameter count, dead-parameter set --
 # is defined there and imported here.
 #
 # Practical note, not merely cosmetic: src/quantum_models/qnn_9c.py is a real
-# importable module, so its body DOES execute inside Ray workers. The FIX-1
-# bug came from module-level state living in __main__, which cloudpickle
-# skips. The quantum module also imports no TensorFlow, so it cannot perturb
-# TF global state (dtype policy, threading) at import time.
-#
-# Re-verify the ansatz whenever you edit the circuit:
-#     python -m src.quantum_models.qnn_10SS
-# It recomputes the dead-parameter set and asserts it matches DEAD_PARAMS.
+# importable module, so its body DOES execute inside Ray workers.
 from src.quantum_models.qnn_10 import (
     N_QUBITS, N_WIRES, QUANTUM_PARAMS, QUANTUM_INPUT_DIM, QUANTUM_OUTPUT_DIM,
     DEAD_PARAMS, LIVE_PARAMS,
@@ -118,13 +86,10 @@ class FlowerClient(fl.client.NumPyClient):
         self.x_test, self.y_test = x_test, y_test
 
         self.dev = make_device()
-        self.eval_dev = make_eval_device()               # [FIX-27] 40x faster
+        self.eval_dev = make_eval_device()              
         self.eval_qnode = make_eval_qnode(self.eval_dev)
 
         self.diff_method = cfg.get("diff_method", "parameter-shift")
-        # [FIX-17] The quantum encoder can only be trained when the diff method
-        # supports differentiating broadcast tape parameters. parameter-shift
-        # does not (PennyLane #4462); adjoint and backprop do.
         self.train_q_encoder = bool(cfg.get("train_quantum_encoder", False))
         if self.train_q_encoder and self.diff_method == "parameter-shift":
             raise ValueError(
@@ -134,17 +99,6 @@ class FlowerClient(fl.client.NumPyClient):
 
         self.k_active = max(1, int(round(len(LIVE_PARAMS) * cfg["activation_rate"])))
 
-        # ------------------------------------------------------------------
-        # [FIX-4] Persistent variables.
-        #
-        # Previously a fresh set of tf.Variable objects was constructed inside
-        # fit() every round while self.optimizer was constructed once in
-        # __init__. Keras 3 optimisers key their slot variables by variable
-        # identity: on round 2 apply_gradients would either raise
-        # "Unknown variable" or silently rebuild. Either way the stated design
-        # goal -- "clients preserve Adam momentum across federated rounds" --
-        # was NOT satisfied. Variables are now allocated once and assign()ed.
-        # ------------------------------------------------------------------
         rng = np.random.default_rng(1234)
         self.v_fe_c_k = tf.Variable(tf.zeros([N_FEATURES, CLASSICAL_FEATURES_DIM], DTYPE))
         self.v_fe_c_b = tf.Variable(tf.zeros([CLASSICAL_FEATURES_DIM], DTYPE))
@@ -164,7 +118,7 @@ class FlowerClient(fl.client.NumPyClient):
         self.optimizer = tf.keras.optimizers.Adam(learning_rate=cfg["lr"])
 
         # ------------------------------------------------------------------
-        # [FIX-5] Masked Adam for the quantum vector with per-parameter state.
+        # Masked Adam for the quantum vector with per-parameter state.
         #
         # A single Adam over the full 32-vector does NOT give "exactly zero
         # drift" for frozen parameters: even with a zero gradient, Adam still
@@ -176,21 +130,11 @@ class FlowerClient(fl.client.NumPyClient):
         self.m_q = tf.Variable(tf.zeros([QUANTUM_PARAMS], DTYPE), trainable=False)
         self.s_q = tf.Variable(tf.zeros([QUANTUM_PARAMS], DTYPE), trainable=False)
         self.t_q = tf.Variable(tf.zeros([QUANTUM_PARAMS], DTYPE), trainable=False)
-
-        # ------------------------------------------------------------------
-        # [FIX-6] Store features in float32 and cast per batch. float64 storage
-        # of a 64k x 784 partition is ~400 MB per client; with several clients
-        # cached per Ray actor this is a genuine OOM risk on Colab.
-        # ------------------------------------------------------------------
-        # [FIX-26] The training pipeline is built LAZILY. Flower calls
-        # client_fn for every message, so an evaluate round previously paid to
-        # construct a tf.data pipeline over the full ~64k x 784 partition
-        # (~200 MB copy plus a 10k-element shuffle buffer) that it never used.
         self._train_iterator = None
 
     @property
     def train_iterator(self):
-        if self._train_iterator is None:                       # [FIX-26]
+        if self._train_iterator is None:                      
             B = self.cfg["batch_size"]
             ds = tf.data.Dataset.from_tensor_slices(
                 (self.x_train.astype(np.float32), self.y_train))
@@ -199,7 +143,6 @@ class FlowerClient(fl.client.NumPyClient):
                                           .repeat().prefetch(tf.data.AUTOTUNE))
         return self._train_iterator
 
-    # ---------------------------------------------------------------- utils
     def get_parameters(self, config):
         return self._pack_full()
 
@@ -222,7 +165,6 @@ class FlowerClient(fl.client.NumPyClient):
             gvar.assign(tf.cast(tf.convert_to_tensor(arr), DTYPE))
         self.v_q_full.assign(tf.cast(tf.convert_to_tensor(w[4]), DTYPE))
 
-    # ------------------------------------------------------------- one step
     def _train_step(self, x_batch, y_batch, qnode, idx_tensor, mask_tensor,
                     global_q_active, mu):
         x = tf.cast(x_batch, DTYPE)
@@ -233,22 +175,6 @@ class FlowerClient(fl.client.NumPyClient):
             classical_features = tf.nn.relu(
                 tf.matmul(x, self.v_fe_c_k) + self.v_fe_c_b)
 
-            # --------------------------------------------------------------
-            # [FIX-7] The quantum encoder output is DETACHED.
-            #
-            # PennyLane's param_shift transform raises
-            #   NotImplementedError: Computing the gradient of broadcasted
-            #   tapes with respect to the broadcasted parameters using the
-            #   parameter-shift rule ... is not supported  (PennyLane #4462)
-            # whenever a batched AngleEmbedding input is itself trainable.
-            # With the previous code this is the crash you hit IMMEDIATELY
-            # after the dtype error is fixed.
-            #
-            # Consequence: v_fe_q_k / v_fe_q_b receive no gradient. Path B's
-            # encoder is a FIXED random projection. This must be stated in the
-            # paper. The alternative (per-sample, non-broadcast tapes) costs
-            # ~batch_size x more Python overhead for ~14% more executions.
-            # --------------------------------------------------------------
             quantum_inputs = tf.nn.relu(tf.matmul(x, self.v_fe_q_k) + self.v_fe_q_b)
             if not self.train_q_encoder:
                 quantum_inputs = tf.stop_gradient(quantum_inputs)
@@ -259,7 +185,7 @@ class FlowerClient(fl.client.NumPyClient):
             merged = tf.concat([classical_features, q_out], axis=1)
             logits = tf.matmul(merged, self.v_cl_k) + self.v_cl_b
 
-            # [FIX-8] from_logits=True: no softmax->log round trip, no epsilon
+            # from_logits=True: no softmax->log round trip, no epsilon
             # clipping. Explicit cast so the result cannot be float32.
             ce = tf.nn.sparse_softmax_cross_entropy_with_logits(
                 labels=y, logits=logits)
@@ -304,7 +230,6 @@ class FlowerClient(fl.client.NumPyClient):
         self.t_q.assign(tf.where(act, t_new, self.t_q))
         self.v_q_full.assign(tf.where(act, self.v_q_full - step, self.v_q_full))
 
-    # ------------------------------------------------------------------ fit
     def fit(self, parameters, config):
         import time, traceback
         try:
@@ -315,7 +240,7 @@ class FlowerClient(fl.client.NumPyClient):
 
             self._load(parameters)
 
-            # [FIX-9] Deterministic, SORTED index order. Client and server both
+            # Deterministic, SORTED index order. Client and server both
             # derive indices from the same seed; if generate_sparse_mask ever
             # returns an unsorted or set-ordered array, the client's k-vector
             # and the server's scatter target silently permute. Sorting on both
@@ -350,7 +275,7 @@ class FlowerClient(fl.client.NumPyClient):
                         global_q_active, mu)))
             wall = time.time() - t0
 
-            # [FIX-10] Assert the invariant the paper claims, every round.
+            # Assert the invariant the paper claims, every round.
             frozen_mask = mask_np < 0.5
             drift = float(np.max(np.abs(
                 self.v_q_full.numpy()[frozen_mask] - q_before[frozen_mask]))) \
@@ -368,7 +293,7 @@ class FlowerClient(fl.client.NumPyClient):
             execs = tracker.totals.get("executions", 0)
             kb = sum(w.size for w in payload) * 4 / 1024
 
-            # [FIX-18] Report the MEASURED executions of whatever diff method
+            # Report the MEASURED executions of whatever diff method
             # actually ran, AND the analytic parameter-shift cost, separately
             # and unambiguously. Under adjoint the measured value is 2*B per
             # step and constant in k -- it is NOT a cost result. The hardware-
@@ -394,7 +319,6 @@ class FlowerClient(fl.client.NumPyClient):
         except Exception:
             print(f"\n[CLIENT {self.cid} CRASH]"); traceback.print_exc(); raise
 
-    # ------------------------------------------------------------- evaluate
     def evaluate(self, parameters, config):
         import traceback
         try:
@@ -408,10 +332,6 @@ class FlowerClient(fl.client.NumPyClient):
             fe_q_k = self.v_fe_q_k.numpy(); fe_q_b = self.v_fe_q_b.numpy()
             cl_k = self.v_cl_k.numpy(); cl_b = self.v_cl_b.numpy()
 
-            # [FIX-27] ONE chunk, not 256-sample chunks: default.qubit
-            # vectorises the whole broadcast dimension into a single
-            # (batch, 16) statevector. Chunking throws that away (13.7x vs
-            # 40.1x measured).
             cf = np.maximum(xt @ fe_c_k + fe_c_b, 0.0)
             qi = np.maximum(xt @ fe_q_k + fe_q_b, 0.0)
             qo = np.stack(self.eval_qnode(qi, W), axis=1)
@@ -431,9 +351,7 @@ class FlowerClient(fl.client.NumPyClient):
                 "precision": float(precision_score(yt, pred, average="macro", zero_division=0)),
                 "recall": float(recall_score(yt, pred, average="macro", zero_division=0)),
             }
-            # [FIX-11] roc_auc_score(multi_class='ovr') was raising ValueError on
-            # essentially every call (62 columns vs. fewer classes present in
-            # y_true) and silently returning NaN. Removed rather than faked.
+
         except Exception:
             print(f"\n[CLIENT {self.cid} EVAL CRASH]"); traceback.print_exc(); raise
 
@@ -447,14 +365,6 @@ CLIENT_CACHE = {}
 
 
 def get_fds(num_clients, partitioning, alpha):
-    """[FIX-12] partitioners={"train": N} yields an IidPartitioner.
-
-    The previous code therefore trained on an IID split while the paper claims
-    to address "severe statistical heterogeneity (Client Drift) caused by
-    FEMNIST's Non-IID distribution". FedProx vs FedAvg is untestable under an
-    IID partition -- the proximal term has nothing to correct. This is the
-    single most damaging methodological defect in the previous revision.
-    """
     global _FDS
     if _FDS is None:
         from flwr_datasets import FederatedDataset
@@ -468,7 +378,7 @@ def get_fds(num_clients, partitioning, alpha):
             from flwr_datasets.partitioner import NaturalIdPartitioner
             part = NaturalIdPartitioner(partition_by="writer_id")
         else:
-            part = num_clients          # IID -- baseline arm only
+            part = num_clients       
         _FDS = FederatedDataset(dataset="flwrlabs/femnist",
                                 partitioners={"train": part})
     return _FDS
@@ -476,7 +386,7 @@ def get_fds(num_clients, partitioning, alpha):
 
 def make_client_fn(cfg):
     def client_fn(context: Context) -> fl.client.Client:
-        configure_runtime()                       # [FIX-1] re-apply in worker
+        configure_runtime()                      
         cid = int(context.node_config["partition-id"])
         if cid not in CLIENT_DATA_CACHE:
             fds = get_fds(cfg["num_clients"], cfg["partitioning"], cfg["alpha"])
@@ -489,35 +399,14 @@ def make_client_fn(cfg):
             X, y = X[perm], y[perm]
             s = int(len(X) * 0.8)
             xtr_, ytr_, xte_, yte_ = X[:s], y[:s], X[s:], y[s:]
-            # [FIX-15] Wall-clock is set by local_steps, not by dataset size.
+            # Wall-clock is set by local_steps, not by dataset size.
             # Capping the local training set converts the same compute budget
             # into more epochs per client. Test split is left untouched.
             cap = int(cfg.get("max_train_samples", 0) or 0)
             if cap > 0 and len(xtr_) > cap:
                 xtr_, ytr_ = xtr_[:cap], ytr_[:cap]
             CLIENT_DATA_CACHE[cid] = (xtr_, ytr_, xte_, yte_)
-        # ------------------------------------------------------------------
-        # [FIX-25] Persist the client OBJECT across rounds.
-        #
-        # Flower calls client_fn for EVERY message (verified in
-        # flwr.client.message_handler.handle_legacy_message_from_msgtype:
-        # `client = client_fn(context)`), i.e. once per fit and once per
-        # evaluate, every round. Without this cache a fresh FlowerClient was
-        # built each time, which had two consequences:
-        #
-        #   1. PERFORMANCE: every call reconstructed the tf.Variables, the
-        #      PennyLane device and the tf.data pipeline. Combined with
-        #      FIX-26 this is the bulk of the evaluation cost.
-        #   2. CORRECTNESS: the Adam optimiser was recreated every round, so
-        #      the momentum buffers (m_t, v_t) were reset. The design goal
-        #      "clients preserve momentum persistently across federated
-        #      rounds" was therefore NOT satisfied, even after FIX-4 made the
-        #      variable identities stable within a client.
-        #
-        # NOTE for the paper: caching client state makes this a STATEFUL,
-        # cross-silo setting. It does not transfer to cross-device FL, where
-        # clients are sampled and hold no state between rounds. Declare it.
-        # ------------------------------------------------------------------
+
         key = (cid, cfg["activation_rate"], cfg["diff_method"])
         if key not in CLIENT_CACHE:
             xtr, ytr, xte, yte = CLIENT_DATA_CACHE[cid]
@@ -542,7 +431,7 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
         self.log = {"fit": {}, "eval": {}}
 
     # ------------------------------------------------------------------
-    # [FIX-21] Evaluation dominated wall-clock once adjoint made fit cheap:
+    # Evaluation dominated wall-clock once adjoint made fit cheap:
     # 1921 s of 3212 s (60%) over 20 rounds. Skipping intermediate rounds
     # returns that time to training. The final round always evaluates, so the
     # reported end-point is never an extrapolation.
@@ -585,7 +474,7 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
 
         for j in [0, 1, 2, 3, 5, 6]:
             self.global_weights[j] = acc[j]
-        self.global_weights[4][idx] = acc[4]     # frozen entries untouched
+        self.global_weights[4][idx] = acc[4]  
 
         m = aggregate_metrics([(fr.num_examples, fr.metrics) for _, fr in results])
         self.log["fit"][server_round] = m
@@ -593,7 +482,7 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
         return fl.common.ndarrays_to_parameters(self.global_weights), m
 
     def aggregate_evaluate(self, server_round, results, failures):
-        if not results:                       # skipped round -> nothing to log
+        if not results:                      
             return None, {}
         loss, m = super().aggregate_evaluate(server_round, results, failures)
         self.log["eval"][server_round] = {"loss": loss, **(m or {})}
@@ -603,9 +492,6 @@ class SeedSynchronizedStrategy(fl.server.strategy.FedAvg):
         return loss, m
 
     def _checkpoint(self, server_round):
-        """[FIX-13] Per-round durable state. Previously nothing was written
-        until the simulation finished; a Colab disconnect at round 18/20
-        destroyed the entire run."""
         import json
         os.makedirs(self.results_dir, exist_ok=True)
         np.savez(os.path.join(self.results_dir, "global_weights.npz"),
@@ -705,7 +591,7 @@ if __name__ == "__main__":
           f"{(2*k_active+1)*args.batch_size}")
 
     # ------------------------------------------------------------------
-    # [FIX-19] COST EXPERIMENT. Circuit-execution count under parameter-shift
+    # COST EXPERIMENT. Circuit-execution count under parameter-shift
     # is DETERMINISTIC in (k, B) -- no stochasticity, no data dependence, no
     # parameter dependence. A handful of steps therefore establishes it as
     # firmly as a full training run. This is what licenses training the
@@ -751,7 +637,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     # ------------------------------------------------------------------
-    # [FIX-20] EQUIVALENCE EXPERIMENT. Both methods are exact, so agreement
+    # EQUIVALENCE EXPERIMENT. Both methods are exact, so agreement
     # should be at machine precision (~1e-14). This is the empirical
     # justification for the methodological split; put the table in the paper.
     # ------------------------------------------------------------------
@@ -792,7 +678,7 @@ if __name__ == "__main__":
             json.dump(rows, f, indent=2)
         raise SystemExit(0)
 
-    # -------------------------------------------------- profiling short-cut
+    # profiling short-cut
     if args.profile:
         class _Ctx:
             node_config = {"partition-id": 0}
@@ -836,7 +722,7 @@ if __name__ == "__main__":
         fit_metrics_aggregation_fn=aggregate_metrics,
     )
 
-    # [FIX-14] cpus_per_client=1.0. Each client is single-threaded by
+    # cpus_per_client=1.0. Each client is single-threaded by
     # construction (OMP_NUM_THREADS=1, TF intra/inter=1), so reserving 2 CPUs
     # per actor halved the actor pool and therefore halved throughput.
     fl.simulation.start_simulation(
