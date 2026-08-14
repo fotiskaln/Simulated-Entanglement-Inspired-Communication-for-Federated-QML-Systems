@@ -9,19 +9,14 @@ n_qubits = 3
 
 
 def create_qnode():
-    # Keep the 64-bit C++ simulator (complex128) to prevent parameter-shift crashes
-    dev = qml.device("lightning.qubit", wires=n_qubits + 1, c_dtype=np.complex128)
-    print("[*] PennyLane Quantum Device: lightning.qubit (CPU Parallel Mode - 64-bit locked)")
+    # CRITICAL FIX: c_dtype=np.complex64 forces the C++ backend into 32-bit math
+    dev = qml.device("lightning.qubit", wires=n_qubits + 1, c_dtype=np.complex64)
+    print("[*] PennyLane Quantum Device: lightning.qubit (CPU Parallel Mode - 32-bit locked)")
     
     @qml.qnode(dev, interface="tf", diff_method="parameter-shift")
     def _qnode(inputs, weights_list):
-        # PRECISION BRIDGE: Explicitly cast to 64-bit to satisfy PennyLane's gradient engine
-        inputs = tf.cast(inputs, tf.float64)
-        weights_list = tf.cast(weights_list, tf.float64)
-        
+        # NO CASTING. We accept raw tf.float32 directly from the static graph.
         qml.AngleEmbedding(inputs, wires=range(n_qubits + 1))
-
-        # Pass the 1D tensor directly
         custom_layer(weights_list, n_qubits)
         
         return [qml.expval(qml.PauliZ(wires=i)) for i in range(n_qubits)]
