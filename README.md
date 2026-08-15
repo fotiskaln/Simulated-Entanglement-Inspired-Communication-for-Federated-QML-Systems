@@ -69,3 +69,9 @@ python simulation_10.py --clients 8 --rounds 50 --local_steps 100 \
 --eval_every: Run the evaluation suite every N rounds to save wall-clock time.
 
 *Results (config.json, history.json, and .npz weights) are automatically generated and saved in dynamically named timestamped folders under the qintern2026_results/ directory.*
+
+## 🖼️ Visuals
+In the folder "Plots" there are executable matlab sripts with pngs of their results
+
+## 📏 Data
+In the folder "Data_Collected" you can find the data used for the report and the presentation
